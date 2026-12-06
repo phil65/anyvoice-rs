@@ -6,7 +6,7 @@ use reqwest::Client;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 
-use crate::audio::{Audio, AudioChunk, AudioFormat, le_bytes_to_i16};
+use crate::audio::{Audio, AudioChunk, AudioFormat, estimate_word_timings, le_bytes_to_i16};
 use crate::error::{Error, Result};
 use crate::types::{AudioStream, Gender, SynthesisRequest, TtsProvider, VoiceInfo};
 
@@ -136,6 +136,7 @@ impl TtsProvider for ElevenLabsProvider {
         let resp = self.send_request(req).await?;
         let bytes = resp.bytes().await?;
         let mut audio = Audio::from_pcm_le(&bytes, AudioFormat::PCM_24KHZ_MONO);
+        audio.timings = estimate_word_timings(&req.text, audio.duration_ms());
         if let Some(target) = req.format {
             audio = audio.convert_format(target);
         }

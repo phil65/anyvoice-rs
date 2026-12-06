@@ -116,12 +116,10 @@ impl<P: TtsProvider + 'static> SpeechStream<P> {
         }
         self.sentence_tx.take();
         if let Some(handle) = self.sink_task.take() {
-            handle
-                .await
-                .map_err(|e| Error::Provider {
-                    provider: "stream",
-                    message: format!("sink task failed: {e}"),
-                })??;
+            handle.await.map_err(|e| Error::Provider {
+                provider: "stream",
+                message: format!("sink task failed: {e}"),
+            })??;
         }
         Ok(())
     }
@@ -238,6 +236,9 @@ mod tests {
         stream.feed("Charlie final.").await.unwrap();
         stream.finish().await.unwrap();
 
-        assert_eq!(*seen.lock().unwrap(), vec![b'A' as i16, b'B' as i16, b'C' as i16]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![b'A' as i16, b'B' as i16, b'C' as i16]
+        );
     }
 }

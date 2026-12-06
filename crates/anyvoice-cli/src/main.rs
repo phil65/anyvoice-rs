@@ -3,8 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyvoice::{
-    CachedProvider, EdgeProvider, ElevenLabsProvider, OpenAiProvider, SynthesisRequest,
-    TtsProvider,
+    CachedProvider, EdgeProvider, ElevenLabsProvider, OpenAiProvider, SynthesisRequest, TtsProvider,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -16,7 +15,11 @@ enum ProviderKind {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "anyvoice", version, about = "Fast Rust TTS CLI (Edge TTS, OpenAI, ElevenLabs)")]
+#[command(
+    name = "anyvoice",
+    version,
+    about = "Fast Rust TTS CLI (Edge TTS, OpenAI, ElevenLabs)"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

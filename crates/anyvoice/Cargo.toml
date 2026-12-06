@@ -12,10 +12,10 @@ categories = ["multimedia::audio", "asynchronous"]
 
 [features]
 default = ["openai", "edge", "elevenlabs"]
-openai = ["dep:reqwest"]
+openai = ["dep:reqwest", "dep:secrecy"]
 edge = ["dep:reqwest", "dep:tokio-tungstenite", "dep:http", "dep:url", "dep:chrono", "dep:rand"]
-elevenlabs = ["dep:reqwest"]
-playback = ["dep:cpal"]
+elevenlabs = ["dep:reqwest", "dep:secrecy"]
+playback = ["dep:cpal", "dep:tracing"]
 all = ["openai", "edge", "elevenlabs", "playback"]
 
 [dependencies]
@@ -28,7 +28,7 @@ hex.workspace = true
 http = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
-secrecy.workspace = true
+secrecy = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -36,6 +36,6 @@ symphonia.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite = { workspace = true, optional = true }
-tracing.workspace = true
+tracing = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 uuid.workspace = true

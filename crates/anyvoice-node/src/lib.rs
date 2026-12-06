@@ -40,6 +40,7 @@ pub struct JsWordTiming {
     pub text: String,
     pub offset_ms: f64,
     pub duration_ms: f64,
+    pub estimated: bool,
 }
 
 #[napi(object)]
@@ -180,7 +181,10 @@ impl VoiceClient {
     /// Returns a new `VoiceClient` backed by a SHA-256 disk cache in `cacheDir`.
     #[napi]
     pub fn with_cache(&self, cache_dir: String) -> Self {
-        let cached = CachedProvider::new(DynProvider(Arc::clone(&self.provider)), PathBuf::from(cache_dir));
+        let cached = CachedProvider::new(
+            DynProvider(Arc::clone(&self.provider)),
+            PathBuf::from(cache_dir),
+        );
         Self {
             provider: Arc::new(cached),
         }
@@ -217,6 +221,7 @@ impl VoiceClient {
                     text: t.text,
                     offset_ms: t.offset_ms as f64,
                     duration_ms: t.duration_ms as f64,
+                    estimated: t.estimated,
                 })
                 .collect(),
             vtt,
@@ -246,6 +251,7 @@ impl VoiceClient {
                     text: t.text,
                     offset_ms: t.offset_ms as f64,
                     duration_ms: t.duration_ms as f64,
+                    estimated: t.estimated,
                 })
                 .collect(),
         })

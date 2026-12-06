@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Linux (fmt, clippy, test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Rustfmt
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy -p anyvoice -p anyvoice-cli -p anyvoice-node --all-targets -- -D warnings
+      - name: Unit tests
+        run: cargo test -p anyvoice -p anyvoice-cli
+
+  feature-matrix:
+    name: Feature matrix (${{ matrix.features }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        features:
+          - "--no-default-features"
+          - "--no-default-features --features openai"
+          - "--no-default-features --features edge"
+          - "--no-default-features --features elevenlabs"
+          - "--all-features"
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install ALSA dev headers (for playback feature)
+        if: matrix.features == '--all-features'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check anyvoice (${{ matrix.features }})
+        run: cargo check -p anyvoice ${{ matrix.features }}
+
+  node-bindings:
+    name: Node bindings (napi-rs)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and test @phil65/anyvoice
+        run: |
+          cd crates/anyvoice-node
+          npm ci
+          npm run build:debug
+          node --test test.mjs
+
+  python-bindings:
+    name: Python bindings (${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.14", "3.15"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: astral-sh/setup-uv@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and test anyvoice-rs
+        run: |
+          cd crates/anyvoice-py
+          uv sync
+          uv run pytest -v

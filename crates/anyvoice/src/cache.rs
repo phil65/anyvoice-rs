@@ -49,9 +49,17 @@ impl<P: TtsProvider> CachedProvider<P> {
         h.update(b"\0");
         h.update(req.voice.as_deref().unwrap_or("").as_bytes());
         h.update(b"\0");
-        h.update(req.speed.map_or(String::new(), |v| format!("{v:.4}")).as_bytes());
+        h.update(
+            req.speed
+                .map_or(String::new(), |v| format!("{v:.4}"))
+                .as_bytes(),
+        );
         h.update(b"\0");
-        h.update(req.pitch.map_or(String::new(), |v| format!("{v:.4}")).as_bytes());
+        h.update(
+            req.pitch
+                .map_or(String::new(), |v| format!("{v:.4}"))
+                .as_bytes(),
+        );
         h.update(b"\0");
         h.update(req.instructions.as_deref().unwrap_or("").as_bytes());
         h.update(b"\0");
@@ -90,12 +98,16 @@ impl<P: TtsProvider> CachedProvider<P> {
         std::fs::create_dir_all(&self.cache_dir)?;
         let (wav_path, timings_path) = self.entry_paths(key);
         // Atomic write via temp file + rename so concurrent readers never see partial files.
-        let tmp_wav = self.cache_dir.join(format!(".{key}.{}.wav.tmp", uuid::Uuid::new_v4()));
+        let tmp_wav = self
+            .cache_dir
+            .join(format!(".{key}.{}.wav.tmp", uuid::Uuid::new_v4()));
         std::fs::write(&tmp_wav, audio.to_wav_bytes())?;
         std::fs::rename(&tmp_wav, &wav_path)?;
 
         if !audio.timings.is_empty() {
-            let tmp_json = self.cache_dir.join(format!(".{key}.{}.json.tmp", uuid::Uuid::new_v4()));
+            let tmp_json = self
+                .cache_dir
+                .join(format!(".{key}.{}.json.tmp", uuid::Uuid::new_v4()));
             std::fs::write(&tmp_json, serde_json::to_vec(&audio.timings)?)?;
             std::fs::rename(&tmp_json, &timings_path)?;
         }
@@ -172,6 +184,7 @@ mod tests {
                     text: "hi".into(),
                     offset_ms: 0,
                     duration_ms: 10,
+                    estimated: false,
                 }],
             ))
         }
@@ -184,7 +197,8 @@ mod tests {
     #[tokio::test]
     async fn hits_disk_cache_on_repeated_requests() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let dir = std::env::temp_dir().join(format!("anyvoice-cache-test-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("anyvoice-cache-test-{}", uuid::Uuid::new_v4()));
         let cached = CachedProvider::new(CountingProvider(Arc::clone(&calls)), &dir);
 
         let req = SynthesisRequest::new("Hello cached world").voice("nova");

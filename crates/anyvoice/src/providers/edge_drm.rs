@@ -4,30 +4,108 @@ const WIN_EPOCH_SECS: i64 = 11_644_473_600;
 const TRUSTED_CLIENT_TOKEN: &str = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
 
 const SHA256_INITIAL: [u32; 8] = [
-    0x6A09_E667, 0xBB67_AE85, 0x3C6E_F372, 0xA54F_F53A, 0x510E_527F, 0x9B05_688C, 0x1F83_D9AB,
+    0x6A09_E667,
+    0xBB67_AE85,
+    0x3C6E_F372,
+    0xA54F_F53A,
+    0x510E_527F,
+    0x9B05_688C,
+    0x1F83_D9AB,
     0x5BE0_CD19,
 ];
 
 const SHA256_STATE: [u32; 8] = [
-    0xFD9F_BEA2, 0x9124_3CE7, 0xBE49_9094, 0xCD2E_1E0A, 0x6C00_6F49, 0x04BD_35AB, 0xFEB0_A7E4,
+    0xFD9F_BEA2,
+    0x9124_3CE7,
+    0xBE49_9094,
+    0xCD2E_1E0A,
+    0x6C00_6F49,
+    0x04BD_35AB,
+    0xFEB0_A7E4,
     0x03EF_FBD2,
 ];
 
 const SHA256_SCHEDULE: [u32; 14] = [
-    0xEB24_BF9E, 0x1558_691F, 0xA0C0_9EE2, 0x0CFA_32BA, 0xA622_EE8C, 0xD1DD_9491, 0xC0DD_25A0,
-    0xF9E7_0AB6, 0xF0C3_1573, 0x7058_CE4E, 0x7188_E606, 0x00E5_AB33, 0xD258_B060, 0x7276_6564,
+    0xEB24_BF9E,
+    0x1558_691F,
+    0xA0C0_9EE2,
+    0x0CFA_32BA,
+    0xA622_EE8C,
+    0xD1DD_9491,
+    0xC0DD_25A0,
+    0xF9E7_0AB6,
+    0xF0C3_1573,
+    0x7058_CE4E,
+    0x7188_E606,
+    0x00E5_AB33,
+    0xD258_B060,
+    0x7276_6564,
 ];
 
 const SHA256_K: [u32; 64] = [
-    0x428A_2F98, 0x7137_4491, 0xB5C0_FBCF, 0xE9B5_DBA5, 0x3956_C25B, 0x59F1_11F1, 0x923F_82A4,
-    0xAB1C_5ED5, 0xD807_AA98, 0x1283_5B01, 0x2431_85BE, 0x550C_7DC3, 0x72BE_5D74, 0x80DE_B1FE,
-    0x9BDC_06A7, 0xC19B_F174, 0xE49B_69C1, 0xEFBE_4786, 0x0FC1_9DC6, 0x240C_A1CC, 0x2DE9_2C6F,
-    0x4A74_84AA, 0x5CB0_A9DC, 0x76F9_88DA, 0x983E_5152, 0xA831_C66D, 0xB003_27C8, 0xBF59_7FC7,
-    0xC6E0_0BF3, 0xD5A7_9147, 0x06CA_6351, 0x1429_2967, 0x27B7_0A85, 0x2E1B_2138, 0x4D2C_6DFC,
-    0x5338_0D13, 0x650A_7354, 0x766A_0ABB, 0x81C2_C92E, 0x9272_2C85, 0xA2BF_E8A1, 0xA81A_664B,
-    0xC24B_8B70, 0xC76C_51A3, 0xD192_E819, 0xD699_0624, 0xF40E_3585, 0x106A_A070, 0x19A4_C116,
-    0x1E37_6C08, 0x2748_774C, 0x34B0_BCB5, 0x391C_0CB3, 0x4ED8_AA4A, 0x5B9C_CA4F, 0x682E_6FF3,
-    0x748F_82EE, 0x78A5_636F, 0x84C8_7814, 0x8CC7_0208, 0x90BE_FFFA, 0xA450_6CEB, 0xBEF9_A3F7,
+    0x428A_2F98,
+    0x7137_4491,
+    0xB5C0_FBCF,
+    0xE9B5_DBA5,
+    0x3956_C25B,
+    0x59F1_11F1,
+    0x923F_82A4,
+    0xAB1C_5ED5,
+    0xD807_AA98,
+    0x1283_5B01,
+    0x2431_85BE,
+    0x550C_7DC3,
+    0x72BE_5D74,
+    0x80DE_B1FE,
+    0x9BDC_06A7,
+    0xC19B_F174,
+    0xE49B_69C1,
+    0xEFBE_4786,
+    0x0FC1_9DC6,
+    0x240C_A1CC,
+    0x2DE9_2C6F,
+    0x4A74_84AA,
+    0x5CB0_A9DC,
+    0x76F9_88DA,
+    0x983E_5152,
+    0xA831_C66D,
+    0xB003_27C8,
+    0xBF59_7FC7,
+    0xC6E0_0BF3,
+    0xD5A7_9147,
+    0x06CA_6351,
+    0x1429_2967,
+    0x27B7_0A85,
+    0x2E1B_2138,
+    0x4D2C_6DFC,
+    0x5338_0D13,
+    0x650A_7354,
+    0x766A_0ABB,
+    0x81C2_C92E,
+    0x9272_2C85,
+    0xA2BF_E8A1,
+    0xA81A_664B,
+    0xC24B_8B70,
+    0xC76C_51A3,
+    0xD192_E819,
+    0xD699_0624,
+    0xF40E_3585,
+    0x106A_A070,
+    0x19A4_C116,
+    0x1E37_6C08,
+    0x2748_774C,
+    0x34B0_BCB5,
+    0x391C_0CB3,
+    0x4ED8_AA4A,
+    0x5B9C_CA4F,
+    0x682E_6FF3,
+    0x748F_82EE,
+    0x78A5_636F,
+    0x84C8_7814,
+    0x8CC7_0208,
+    0x90BE_FFFA,
+    0xA450_6CEB,
+    0xBEF9_A3F7,
     0xC671_78F2,
 ];
 
@@ -214,9 +292,11 @@ fn cs64_digest(data: &[u8], digest: &[u8; 32]) -> (u32, u32) {
     prefixed.extend_from_slice(data);
     for (idx, word) in words_le4_even(&prefixed).into_iter().enumerate() {
         let mut term = word.wrapping_mul(if idx % 2 == 0 { key_a } else { key_b });
-        let mut offset = word
-            .rotate_left(16)
-            .wrapping_mul(if idx % 2 == 0 { 0xEF05_69FB } else { 0xC317_13DB });
+        let mut offset = word.rotate_left(16).wrapping_mul(if idx % 2 == 0 {
+            0xEF05_69FB
+        } else {
+            0xC317_13DB
+        });
         if idx == 0 {
             term = term.wrapping_add(CS64_ADJUSTMENT0.wrapping_mul(factors[0]));
             offset = offset.wrapping_add(CS64_ADJUSTMENT1);
@@ -235,7 +315,8 @@ fn cs64_digest(data: &[u8], digest: &[u8; 32]) -> (u32, u32) {
         let y = terms[i + 1];
         let t = offsets[i].wrapping_add(x).rotate_left(16);
         let q = t.wrapping_mul(0x76F5_0F34);
-        swap_acc = swap_acc.wrapping_add(q.rotate_left(16).wrapping_mul(0xC3EF_EA97).wrapping_add(q));
+        swap_acc =
+            swap_acc.wrapping_add(q.rotate_left(16).wrapping_mul(0xC3EF_EA97).wrapping_add(q));
 
         let t = offsets[i + 1].wrapping_add(y).rotate_left(16);
         let q = t.wrapping_mul(0x1881_CE3C);
@@ -273,7 +354,11 @@ pub(crate) fn generate_sec_ms_gec_v2(unix_secs: i64) -> String {
     let mut cs_bytes = [0u8; 8];
     cs_bytes[0..4].copy_from_slice(&w0.to_le_bytes());
     cs_bytes[4..8].copy_from_slice(&w1.to_le_bytes());
-    format!("{}-{}", hex::encode_upper(cs_bytes), hex::encode_upper(digest))
+    format!(
+        "{}-{}",
+        hex::encode_upper(cs_bytes),
+        hex::encode_upper(digest)
+    )
 }
 
 #[cfg(test)]

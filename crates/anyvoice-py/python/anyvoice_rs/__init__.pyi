@@ -2,6 +2,7 @@ class WordTiming:
     text: str
     offset_ms: int
     duration_ms: int
+    estimated: bool
 
 class VoiceInfo:
     id: str

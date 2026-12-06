@@ -73,6 +73,50 @@ pub struct WordTiming {
     pub offset_ms: u64,
     /// Duration of the word in milliseconds.
     pub duration_ms: u64,
+    /// `false` when emitted natively by the TTS engine (e.g. Edge `WordBoundary`),
+    /// `true` when estimated proportionally from text and audio duration.
+    #[serde(default)]
+    pub estimated: bool,
+}
+
+/// Estimates word-level timings proportionally across `total_duration_ms` for providers that
+/// do not emit native word-boundary metadata.
+#[must_use]
+pub fn estimate_word_timings(text: &str, total_duration_ms: u64) -> Vec<WordTiming> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.is_empty() || total_duration_ms == 0 {
+        return Vec::new();
+    }
+    let weights: Vec<f64> = words
+        .iter()
+        .map(|w| {
+            let base = (w.chars().filter(|c| c.is_alphanumeric()).count().max(1)) as f64;
+            let pause = if w.ends_with(['.', '!', '?']) {
+                3.5
+            } else if w.ends_with([',', ';', ':']) {
+                1.8
+            } else {
+                0.5
+            };
+            base + pause
+        })
+        .collect();
+    let total_weight: f64 = weights.iter().sum();
+    let mut cursor = 0.0f64;
+    let mut out = Vec::with_capacity(words.len());
+    for (word, weight) in words.into_iter().zip(weights) {
+        let share = (weight / total_weight) * (total_duration_ms as f64);
+        let offset_ms = cursor.round() as u64;
+        let duration_ms = share.round().max(1.0) as u64;
+        cursor += share;
+        out.push(WordTiming {
+            text: word.to_string(),
+            offset_ms: offset_ms.min(total_duration_ms),
+            duration_ms: duration_ms.min(total_duration_ms.saturating_sub(offset_ms)),
+            estimated: true,
+        });
+    }
+    out
 }
 
 /// A single streamed chunk of PCM audio with explicit format and optional word timings.
@@ -216,6 +260,7 @@ impl Audio {
                 text: t.text.clone(),
                 offset_ms: t.offset_ms.saturating_add(offset_ms),
                 duration_ms: t.duration_ms,
+                estimated: t.estimated,
             });
         }
     }
@@ -442,7 +487,8 @@ fn resample_linear(samples: &[i16], channels: u16, from_rate: u32, to_rate: u32)
     if in_frames == 0 || from_rate == 0 || to_rate == 0 {
         return Vec::new();
     }
-    let out_frames = ((in_frames as u64 * u64::from(to_rate)) / u64::from(from_rate)).max(1) as usize;
+    let out_frames =
+        ((in_frames as u64 * u64::from(to_rate)) / u64::from(from_rate)).max(1) as usize;
     let ratio = f64::from(from_rate) / f64::from(to_rate);
     let mut out = Vec::with_capacity(out_frames * ch);
 
@@ -501,15 +547,28 @@ mod tests {
                     text: "Hello".into(),
                     offset_ms: 0,
                     duration_ms: 350,
+                    estimated: false,
                 },
                 WordTiming {
                     text: "world".into(),
                     offset_ms: 360,
                     duration_ms: 400,
+                    estimated: false,
                 },
             ],
         );
         let vtt = audio.to_vtt(4);
         assert!(vtt.starts_with("WEBVTT\n\n00:00:00.000 --> 00:00:00.760\nHello world\n"));
+    }
+
+    #[test]
+    fn estimated_timings_cover_full_duration() {
+        let timings = estimate_word_timings("Hello, world! Ready now.", 2000);
+        assert_eq!(timings.len(), 4);
+        assert!(timings.iter().all(|t| t.estimated));
+        assert_eq!(timings[0].offset_ms, 0);
+        let last = timings.last().unwrap();
+        assert!(last.offset_ms + last.duration_ms <= 2000);
+        assert!(last.offset_ms + last.duration_ms >= 1990);
     }
 }

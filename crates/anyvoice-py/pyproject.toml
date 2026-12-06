@@ -24,6 +24,13 @@ classifiers = [
 Homepage = "https://github.com/phil65/anyvoice-rs"
 Repository = "https://github.com/phil65/anyvoice-rs"
 
+[dependency-groups]
+dev = ["pytest>=9.0", "pytest-asyncio>=1.2"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
 [tool.maturin]
 features = ["pyo3/extension-module"]
 python-source = "python"

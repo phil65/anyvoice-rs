@@ -83,7 +83,10 @@ impl EdgeProvider {
         );
         headers.insert("Pragma", HeaderValue::from_static("no-cache"));
         headers.insert("Cache-Control", HeaderValue::from_static("no-cache"));
-        headers.insert("Accept-Language", HeaderValue::from_static("en-US,en;q=0.9"));
+        headers.insert(
+            "Accept-Language",
+            HeaderValue::from_static("en-US,en;q=0.9"),
+        );
         headers.insert(
             "Cookie",
             HeaderValue::from_str(&format!("muid={};", generate_muid()))
@@ -366,6 +369,7 @@ fn parse_metadata_timings(body: &str, out: &mut Vec<WordTiming>) {
                     // Edge reports 100-nanosecond ticks -> divide by 10_000 for ms.
                     offset_ms: item.data.offset / 10_000,
                     duration_ms: item.data.duration / 10_000,
+                    estimated: false,
                 });
             }
         }

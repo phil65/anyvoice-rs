@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyvoice::{
-    Audio as CoreAudio, AudioFormat, AudioStream, CachedProvider, EdgeProvider,
-    ElevenLabsProvider, OpenAiProvider, SynthesisRequest, TtsProvider, VoiceInfo as CoreVoiceInfo,
+    Audio as CoreAudio, AudioFormat, AudioStream, CachedProvider, EdgeProvider, ElevenLabsProvider,
+    OpenAiProvider, SynthesisRequest, TtsProvider, VoiceInfo as CoreVoiceInfo,
     WordTiming as CoreWordTiming,
 };
 use pyo3::exceptions::PyRuntimeError;
@@ -46,6 +46,8 @@ struct PyWordTiming {
     offset_ms: u64,
     #[pyo3(get)]
     duration_ms: u64,
+    #[pyo3(get)]
+    estimated: bool,
 }
 
 impl From<CoreWordTiming> for PyWordTiming {
@@ -54,6 +56,7 @@ impl From<CoreWordTiming> for PyWordTiming {
             text: t.text,
             offset_ms: t.offset_ms,
             duration_ms: t.duration_ms,
+            estimated: t.estimated,
         }
     }
 }
@@ -276,7 +279,10 @@ impl PyVoiceClient {
         let provider = Arc::clone(&self.provider);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let voices = provider.list_voices().await.map_err(to_py_err)?;
-            Ok(voices.into_iter().map(PyVoiceInfo::from).collect::<Vec<_>>())
+            Ok(voices
+                .into_iter()
+                .map(PyVoiceInfo::from)
+                .collect::<Vec<_>>())
         })
     }
 }

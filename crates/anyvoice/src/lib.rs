@@ -10,7 +10,10 @@ pub mod sink;
 pub mod stream;
 pub mod types;
 
-pub use audio::{Audio, AudioChunk, AudioFormat, WordTiming, decode_audio_bytes, encode_wav};
+pub use audio::{
+    Audio, AudioChunk, AudioFormat, WordTiming, decode_audio_bytes, encode_wav,
+    estimate_word_timings,
+};
 pub use cache::CachedProvider;
 pub use error::{Error, Result};
 #[cfg(feature = "edge")]
