@@ -62,6 +62,32 @@ class VoiceClient:
         model: str | None = None,
         voice: str | None = None,
     ) -> VoiceClient: ...
+    @staticmethod
+    def gemini(
+        *,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        model: str | None = None,
+        voice: str | None = None,
+        language_code: str | None = None,
+    ) -> VoiceClient: ...
+    @staticmethod
+    def cartesia(
+        *,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        model: str | None = None,
+        voice: str | None = None,
+        language: str | None = None,
+        api_version: str | None = None,
+    ) -> VoiceClient: ...
+    @staticmethod
+    def deepgram(
+        *,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        voice: str | None = None,
+    ) -> VoiceClient: ...
     def with_cache(self, cache_dir: str) -> VoiceClient: ...
     def stream(
         self,

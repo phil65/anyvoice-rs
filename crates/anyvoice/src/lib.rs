@@ -16,10 +16,16 @@ pub use audio::{
 };
 pub use cache::CachedProvider;
 pub use error::{Error, Result};
+#[cfg(feature = "cartesia")]
+pub use providers::CartesiaProvider;
+#[cfg(feature = "deepgram")]
+pub use providers::DeepgramProvider;
 #[cfg(feature = "edge")]
 pub use providers::EdgeProvider;
 #[cfg(feature = "elevenlabs")]
 pub use providers::ElevenLabsProvider;
+#[cfg(feature = "gemini")]
+pub use providers::GeminiProvider;
 #[cfg(feature = "openai")]
 pub use providers::OpenAiProvider;
 pub use sentence::{SentenceSplitter, split_sentences};

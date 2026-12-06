@@ -36,6 +36,9 @@ jobs:
           - "--no-default-features --features openai"
           - "--no-default-features --features edge"
           - "--no-default-features --features elevenlabs"
+          - "--no-default-features --features gemini"
+          - "--no-default-features --features cartesia"
+          - "--no-default-features --features deepgram"
           - "--all-features"
     steps:
       - uses: actions/checkout@v7

@@ -21,6 +21,10 @@ test("VoiceClient exposes providerId and withCache", () => {
   assert.equal(edge.providerId, "edge");
   const cached = edge.withCache(path.join(os.tmpdir(), "anyvoice-node-cache-unit"));
   assert.equal(cached.providerId, "edge");
+
+  assert.equal(VoiceClient.gemini({ apiKey: "test", voice: "Kore" }).providerId, "gemini");
+  assert.equal(VoiceClient.cartesia({ apiKey: "test", model: "sonic-3" }).providerId, "cartesia");
+  assert.equal(VoiceClient.deepgram({ apiKey: "test", voice: "aura-2-orion-en" }).providerId, "deepgram");
 });
 
 test("live Edge TTS synthesis + word timings + disk cache", { skip: process.env.ANYVOICE_LIVE !== "1" }, async () => {

@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyvoice::{
-    Audio, AudioStream, CachedProvider, EdgeProvider, ElevenLabsProvider, OpenAiProvider,
-    SynthesisRequest, TtsProvider, VoiceInfo,
+    Audio, AudioStream, CachedProvider, CartesiaProvider, DeepgramProvider, EdgeProvider,
+    ElevenLabsProvider, GeminiProvider, OpenAiProvider, SynthesisRequest, TtsProvider, VoiceInfo,
 };
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -65,6 +65,32 @@ pub struct ElevenLabsOptions {
     pub api_key: Option<String>,
     pub base_url: Option<String>,
     pub model: Option<String>,
+    pub voice: Option<String>,
+}
+
+#[napi(object)]
+pub struct GeminiOptions {
+    pub api_key: Option<String>,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub voice: Option<String>,
+    pub language_code: Option<String>,
+}
+
+#[napi(object)]
+pub struct CartesiaOptions {
+    pub api_key: Option<String>,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub voice: Option<String>,
+    pub language: Option<String>,
+    pub api_version: Option<String>,
+}
+
+#[napi(object)]
+pub struct DeepgramOptions {
+    pub api_key: Option<String>,
+    pub base_url: Option<String>,
     pub voice: Option<String>,
 }
 
@@ -170,6 +196,95 @@ impl VoiceClient {
         }
         if let Some(m) = opts.model {
             p = p.with_model(m);
+        }
+        if let Some(v) = opts.voice {
+            p = p.with_default_voice(v);
+        }
+        Ok(Self {
+            provider: Arc::new(p),
+        })
+    }
+
+    /// Creates a Google Gemini TTS client (`GEMINI_API_KEY` or `GOOGLE_API_KEY`).
+    #[napi(factory)]
+    pub fn gemini(opts: Option<GeminiOptions>) -> Result<Self> {
+        let opts = opts.unwrap_or(GeminiOptions {
+            api_key: None,
+            base_url: None,
+            model: None,
+            voice: None,
+            language_code: None,
+        });
+        let mut p = match opts.api_key {
+            Some(k) => GeminiProvider::new(k),
+            None => GeminiProvider::from_env().map_err(to_napi_err)?,
+        };
+        if let Some(u) = opts.base_url {
+            p = p.with_base_url(u);
+        }
+        if let Some(m) = opts.model {
+            p = p.with_model(m);
+        }
+        if let Some(v) = opts.voice {
+            p = p.with_default_voice(v);
+        }
+        if let Some(l) = opts.language_code {
+            p = p.with_language_code(l);
+        }
+        Ok(Self {
+            provider: Arc::new(p),
+        })
+    }
+
+    /// Creates a Cartesia Sonic streaming TTS client with native word timestamps (`CARTESIA_API_KEY`).
+    #[napi(factory)]
+    pub fn cartesia(opts: Option<CartesiaOptions>) -> Result<Self> {
+        let opts = opts.unwrap_or(CartesiaOptions {
+            api_key: None,
+            base_url: None,
+            model: None,
+            voice: None,
+            language: None,
+            api_version: None,
+        });
+        let mut p = match opts.api_key {
+            Some(k) => CartesiaProvider::new(k),
+            None => CartesiaProvider::from_env().map_err(to_napi_err)?,
+        };
+        if let Some(u) = opts.base_url {
+            p = p.with_base_url(u);
+        }
+        if let Some(m) = opts.model {
+            p = p.with_model(m);
+        }
+        if let Some(v) = opts.voice {
+            p = p.with_default_voice(v);
+        }
+        if let Some(l) = opts.language {
+            p = p.with_language(l);
+        }
+        if let Some(ver) = opts.api_version {
+            p = p.with_api_version(ver);
+        }
+        Ok(Self {
+            provider: Arc::new(p),
+        })
+    }
+
+    /// Creates a Deepgram Aura-2 streaming TTS client (`DEEPGRAM_API_KEY`).
+    #[napi(factory)]
+    pub fn deepgram(opts: Option<DeepgramOptions>) -> Result<Self> {
+        let opts = opts.unwrap_or(DeepgramOptions {
+            api_key: None,
+            base_url: None,
+            voice: None,
+        });
+        let mut p = match opts.api_key {
+            Some(k) => DeepgramProvider::new(k),
+            None => DeepgramProvider::from_env().map_err(to_napi_err)?,
+        };
+        if let Some(u) = opts.base_url {
+            p = p.with_base_url(u);
         }
         if let Some(v) = opts.voice {
             p = p.with_default_voice(v);

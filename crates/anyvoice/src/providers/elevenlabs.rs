@@ -1,12 +1,16 @@
 //! ElevenLabs Text-to-Speech streaming provider.
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use futures::StreamExt;
 use reqwest::Client;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 
-use crate::audio::{Audio, AudioChunk, AudioFormat, estimate_word_timings, le_bytes_to_i16};
+use crate::audio::{
+    Audio, AudioChunk, AudioFormat, WordTiming, estimate_word_timings, le_bytes_to_i16,
+};
 use crate::error::{Error, Result};
 use crate::types::{AudioStream, Gender, SynthesisRequest, TtsProvider, VoiceInfo};
 
@@ -68,13 +72,17 @@ impl ElevenLabsProvider {
         self
     }
 
-    async fn send_request(&self, req: &SynthesisRequest) -> Result<reqwest::Response> {
+    async fn send_request(
+        &self,
+        req: &SynthesisRequest,
+        path_suffix: &str,
+    ) -> Result<reqwest::Response> {
         if req.text.trim().is_empty() {
             return Err(Error::InvalidInput("text must not be empty".into()));
         }
         let voice = req.voice.as_deref().unwrap_or(&self.default_voice);
         let url = format!(
-            "{}/text-to-speech/{voice}/stream?output_format=pcm_24000",
+            "{}/text-to-speech/{voice}{path_suffix}?output_format=pcm_24000",
             self.base_url
         );
 
@@ -133,10 +141,32 @@ impl TtsProvider for ElevenLabsProvider {
     }
 
     async fn synthesize(&self, req: &SynthesisRequest) -> Result<Audio> {
-        let resp = self.send_request(req).await?;
-        let bytes = resp.bytes().await?;
+        #[derive(Deserialize)]
+        struct WithTimestampsResp {
+            audio_base64: String,
+            #[serde(default)]
+            alignment: Option<CharAlignment>,
+            #[serde(default)]
+            normalized_alignment: Option<CharAlignment>,
+        }
+
+        let resp = self.send_request(req, "/with-timestamps").await?;
+        let parsed: WithTimestampsResp = resp.json().await?;
+        let bytes = BASE64
+            .decode(parsed.audio_base64.trim())
+            .map_err(|e| Error::Codec(format!("invalid ElevenLabs base64 audio: {e}")))?;
+
         let mut audio = Audio::from_pcm_le(&bytes, AudioFormat::PCM_24KHZ_MONO);
-        audio.timings = estimate_word_timings(&req.text, audio.duration_ms());
+        let native_timings = parsed
+            .alignment
+            .or(parsed.normalized_alignment)
+            .map(|a| alignment_to_word_timings(&a))
+            .unwrap_or_default();
+        audio.timings = if native_timings.is_empty() {
+            estimate_word_timings(&req.text, audio.duration_ms())
+        } else {
+            native_timings
+        };
         if let Some(target) = req.format {
             audio = audio.convert_format(target);
         }
@@ -144,7 +174,7 @@ impl TtsProvider for ElevenLabsProvider {
     }
 
     async fn synthesize_stream(&self, req: &SynthesisRequest) -> Result<AudioStream> {
-        let resp = self.send_request(req).await?;
+        let resp = self.send_request(req, "/stream").await?;
         let target_format = req.format;
         let byte_stream = resp.bytes_stream();
 
@@ -238,5 +268,82 @@ impl TtsProvider for ElevenLabsProvider {
                 }
             })
             .collect())
+    }
+}
+
+#[derive(Deserialize)]
+struct CharAlignment {
+    #[serde(default)]
+    characters: Vec<String>,
+    #[serde(default)]
+    character_start_times_seconds: Vec<f64>,
+    #[serde(default)]
+    character_end_times_seconds: Vec<f64>,
+}
+
+/// Aggregates ElevenLabs character-level alignment arrays into word-level [`WordTiming`]s.
+fn alignment_to_word_timings(align: &CharAlignment) -> Vec<WordTiming> {
+    let n = align
+        .characters
+        .len()
+        .min(align.character_start_times_seconds.len())
+        .min(align.character_end_times_seconds.len());
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut start_s = 0.0f64;
+    let mut end_s = 0.0f64;
+
+    let flush = |out: &mut Vec<WordTiming>, word: &mut String, start_s: f64, end_s: f64| {
+        if !word.is_empty() {
+            let offset_ms = (start_s.max(0.0) * 1000.0).round() as u64;
+            let end_ms = (end_s.max(0.0) * 1000.0).round() as u64;
+            out.push(WordTiming {
+                text: std::mem::take(word),
+                offset_ms,
+                duration_ms: end_ms.saturating_sub(offset_ms),
+                estimated: false,
+            });
+        }
+    };
+
+    for i in 0..n {
+        let ch = &align.characters[i];
+        if ch.trim().is_empty() {
+            flush(&mut out, &mut word, start_s, end_s);
+        } else {
+            if word.is_empty() {
+                start_s = align.character_start_times_seconds[i];
+            }
+            word.push_str(ch);
+            end_s = align.character_end_times_seconds[i];
+        }
+    }
+    flush(&mut out, &mut word, start_s, end_s);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aggregates_character_alignment_into_word_timings() {
+        let align = CharAlignment {
+            characters: vec!["H", "i", ",", " ", "g", "o", "!"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            character_start_times_seconds: vec![0.0, 0.08, 0.16, 0.20, 0.30, 0.38, 0.45],
+            character_end_times_seconds: vec![0.08, 0.16, 0.20, 0.30, 0.38, 0.45, 0.52],
+        };
+        let words = alignment_to_word_timings(&align);
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].text, "Hi,");
+        assert_eq!(words[0].offset_ms, 0);
+        assert_eq!(words[0].duration_ms, 200);
+        assert!(!words[0].estimated);
+        assert_eq!(words[1].text, "go!");
+        assert_eq!(words[1].offset_ms, 300);
+        assert_eq!(words[1].duration_ms, 220);
     }
 }

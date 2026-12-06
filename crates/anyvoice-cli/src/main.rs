@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyvoice::{
-    CachedProvider, EdgeProvider, ElevenLabsProvider, OpenAiProvider, SynthesisRequest, TtsProvider,
+    CachedProvider, CartesiaProvider, DeepgramProvider, EdgeProvider, ElevenLabsProvider,
+    GeminiProvider, OpenAiProvider, SynthesisRequest, TtsProvider,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -12,13 +13,16 @@ enum ProviderKind {
     Edge,
     Openai,
     Elevenlabs,
+    Gemini,
+    Cartesia,
+    Deepgram,
 }
 
 #[derive(Debug, Parser)]
 #[command(
     name = "anyvoice",
     version,
-    about = "Fast Rust TTS CLI (Edge TTS, OpenAI, ElevenLabs)"
+    about = "Fast Rust TTS CLI (Edge TTS, OpenAI, ElevenLabs, Gemini, Cartesia, Deepgram)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -140,6 +144,42 @@ fn build_provider(
             }
             if let Some(m) = model {
                 p = p.with_model(m);
+            }
+            if let Some(v) = voice {
+                p = p.with_default_voice(v);
+            }
+            Ok(Arc::new(p))
+        }
+        ProviderKind::Gemini => {
+            let mut p = GeminiProvider::from_env()?;
+            if let Some(u) = base_url {
+                p = p.with_base_url(u);
+            }
+            if let Some(m) = model {
+                p = p.with_model(m);
+            }
+            if let Some(v) = voice {
+                p = p.with_default_voice(v);
+            }
+            Ok(Arc::new(p))
+        }
+        ProviderKind::Cartesia => {
+            let mut p = CartesiaProvider::from_env()?;
+            if let Some(u) = base_url {
+                p = p.with_base_url(u);
+            }
+            if let Some(m) = model {
+                p = p.with_model(m);
+            }
+            if let Some(v) = voice {
+                p = p.with_default_voice(v);
+            }
+            Ok(Arc::new(p))
+        }
+        ProviderKind::Deepgram => {
+            let mut p = DeepgramProvider::from_env()?;
+            if let Some(u) = base_url {
+                p = p.with_base_url(u);
             }
             if let Some(v) = voice {
                 p = p.with_default_voice(v);

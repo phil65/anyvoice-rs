@@ -1,6 +1,6 @@
 {
   "name": "@phil65/anyvoice",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Fast native Rust Text-to-Speech bindings for Node.js & Bun (Edge TTS, OpenAI, ElevenLabs, word timings, disk cache)",
   "license": "MIT",
   "author": "Philipp Temminghoff",

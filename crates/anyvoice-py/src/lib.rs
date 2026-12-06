@@ -6,10 +6,11 @@ use std::sync::{Arc, Mutex as StdMutex};
 #[cfg(feature = "playback")]
 use anyvoice::SpeakerSink;
 use anyvoice::{
-    Audio as CoreAudio, AudioFormat, AudioStream, CachedProvider, CancelHandle, EdgeProvider,
-    ElevenLabsProvider, OpenAiProvider, SharedMemorySink, SpeechStream as CoreSpeechStream,
-    SpeechStreamOptions, StreamMode, SynthesisRequest, TtsProvider, VoiceInfo as CoreVoiceInfo,
-    WavFileSink, WordTiming as CoreWordTiming,
+    Audio as CoreAudio, AudioFormat, AudioStream, CachedProvider, CancelHandle, CartesiaProvider,
+    DeepgramProvider, EdgeProvider, ElevenLabsProvider, GeminiProvider, OpenAiProvider,
+    SharedMemorySink, SpeechStream as CoreSpeechStream, SpeechStreamOptions, StreamMode,
+    SynthesisRequest, TtsProvider, VoiceInfo as CoreVoiceInfo, WavFileSink,
+    WordTiming as CoreWordTiming,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -453,6 +454,95 @@ impl PyVoiceClient {
         }
         if let Some(m) = model {
             p = p.with_model(m);
+        }
+        if let Some(v) = voice {
+            p = p.with_default_voice(v);
+        }
+        Ok(Self {
+            provider: Arc::new(p),
+        })
+    }
+
+    /// Creates a Google Gemini TTS client (`GEMINI_API_KEY` or `GOOGLE_API_KEY`).
+    #[staticmethod]
+    #[pyo3(signature = (*, api_key=None, base_url=None, model=None, voice=None, language_code=None))]
+    fn gemini(
+        api_key: Option<String>,
+        base_url: Option<String>,
+        model: Option<String>,
+        voice: Option<String>,
+        language_code: Option<String>,
+    ) -> PyResult<Self> {
+        let mut p = match api_key {
+            Some(k) => GeminiProvider::new(k),
+            None => GeminiProvider::from_env().map_err(to_py_err)?,
+        };
+        if let Some(u) = base_url {
+            p = p.with_base_url(u);
+        }
+        if let Some(m) = model {
+            p = p.with_model(m);
+        }
+        if let Some(v) = voice {
+            p = p.with_default_voice(v);
+        }
+        if let Some(l) = language_code {
+            p = p.with_language_code(l);
+        }
+        Ok(Self {
+            provider: Arc::new(p),
+        })
+    }
+
+    /// Creates a Cartesia Sonic streaming TTS client with native word timestamps (`CARTESIA_API_KEY`).
+    #[staticmethod]
+    #[pyo3(signature = (*, api_key=None, base_url=None, model=None, voice=None, language=None, api_version=None))]
+    fn cartesia(
+        api_key: Option<String>,
+        base_url: Option<String>,
+        model: Option<String>,
+        voice: Option<String>,
+        language: Option<String>,
+        api_version: Option<String>,
+    ) -> PyResult<Self> {
+        let mut p = match api_key {
+            Some(k) => CartesiaProvider::new(k),
+            None => CartesiaProvider::from_env().map_err(to_py_err)?,
+        };
+        if let Some(u) = base_url {
+            p = p.with_base_url(u);
+        }
+        if let Some(m) = model {
+            p = p.with_model(m);
+        }
+        if let Some(v) = voice {
+            p = p.with_default_voice(v);
+        }
+        if let Some(l) = language {
+            p = p.with_language(l);
+        }
+        if let Some(ver) = api_version {
+            p = p.with_api_version(ver);
+        }
+        Ok(Self {
+            provider: Arc::new(p),
+        })
+    }
+
+    /// Creates a Deepgram Aura-2 streaming TTS client (`DEEPGRAM_API_KEY`).
+    #[staticmethod]
+    #[pyo3(signature = (*, api_key=None, base_url=None, voice=None))]
+    fn deepgram(
+        api_key: Option<String>,
+        base_url: Option<String>,
+        voice: Option<String>,
+    ) -> PyResult<Self> {
+        let mut p = match api_key {
+            Some(k) => DeepgramProvider::new(k),
+            None => DeepgramProvider::from_env().map_err(to_py_err)?,
+        };
+        if let Some(u) = base_url {
+            p = p.with_base_url(u);
         }
         if let Some(v) = voice {
             p = p.with_default_voice(v);

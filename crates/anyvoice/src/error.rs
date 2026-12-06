@@ -23,7 +23,14 @@ pub enum Error {
     },
 
     /// HTTP transport error.
-    #[cfg(any(feature = "openai", feature = "edge", feature = "elevenlabs"))]
+    #[cfg(any(
+        feature = "openai",
+        feature = "edge",
+        feature = "elevenlabs",
+        feature = "gemini",
+        feature = "cartesia",
+        feature = "deepgram"
+    ))]
     #[error("http error: {0}")]
     Http(#[from] reqwest::Error),
 

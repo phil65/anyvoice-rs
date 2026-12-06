@@ -7,7 +7,10 @@ Fast, unified async Text-to-Speech in Rust with native bindings for **Node.js / 
 - **Multiple providers behind one typed interface:**
   - **Microsoft Edge Neural TTS** (`edge`) — free, zero API key, native WebSocket + `Sec-MS-GEC` clock-skew handling + `WordBoundary` timings + in-process `symphonia` MP3→PCM decoding.
   - **OpenAI & OpenAI-compatible** (`openai`) — `gpt-4o-mini-tts` (with delivery `instructions`), `tts-1`, `tts-1-hd`, streaming raw PCM, and custom `base_url` for local servers (Kokoro-FastAPI, Speaches, OpenedAI Speech).
-  - **ElevenLabs** (`elevenlabs`) — streaming 24 kHz PCM + live voice listing.
+  - **ElevenLabs** (`elevenlabs`) — streaming 24 kHz PCM, native word timings (`/with-timestamps`), and live voice listing.
+  - **Google Gemini TTS** (`gemini`) — `gemini-2.5-flash-preview-tts` / `pro-tts`, natural-language delivery `instructions`, raw 24 kHz PCM, and 30 prebuilt voices (`Kore`, `Puck`, `Fenrir`, ...).
+  - **Cartesia Sonic** (`cartesia`) — `sonic-3` / `sonic-2` ultra-low-latency SSE PCM streaming + native word timestamps + live voice listing.
+  - **Deepgram Aura-2** (`deepgram`) — low-latency `linear16` 24 kHz HTTP PCM streaming.
 - **Explicit audio formats & timings:** every `Audio` / `AudioChunk` carries `{ sample_rate, channels }`, `.duration()`, `.to_wav_bytes()`, `.convert_format()`, and `WordTiming` + WebVTT (`.to_vtt()`) export.
 - **Pipelined `SpeechStream`:** prefetches upcoming sentences concurrently while playing strictly in order, with a smart `SentenceSplitter` that preserves decimals (`3.14`), versions (`v0.5.1`), URLs, and abbreviations (`Dr.`, `e.g.`).
 - **Content-addressed disk cache (`CachedProvider`):** SHA-256 `.wav` + `.timings.json` cache for 0 ms / \$0 repeated runs (ideal for scripted demo videos and tests).

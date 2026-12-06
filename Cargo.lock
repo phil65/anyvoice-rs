@@ -94,9 +94,10 @@ dependencies = [
 
 [[package]]
 name = "anyvoice"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
+ "base64",
  "bytes",
  "chrono",
  "cpal",
@@ -120,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "anyvoice-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyvoice",
  "async-trait",
@@ -132,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "anyvoice-node"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyvoice",
  "async-trait",
@@ -144,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "anyvoice-py"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyvoice",
  "async-trait",
