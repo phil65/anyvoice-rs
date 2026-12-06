@@ -25,6 +25,6 @@ pub use providers::OpenAiProvider;
 pub use sentence::{SentenceSplitter, split_sentences};
 #[cfg(feature = "playback")]
 pub use sink::SpeakerSink;
-pub use sink::{AudioSink, CallbackSink, MemorySink, WavFileSink};
-pub use stream::{SpeechStream, SpeechStreamOptions};
+pub use sink::{AudioSink, CallbackSink, MemorySink, SharedMemorySink, WavFileSink};
+pub use stream::{CancelHandle, SpeechStream, SpeechStreamOptions, StreamMode};
 pub use types::{AudioStream, Gender, SynthesisRequest, TtsProvider, VoiceInfo};

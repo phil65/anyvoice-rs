@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::StreamExt;
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::audio::AudioChunk;
 use crate::error::{Error, Result};
@@ -17,15 +17,48 @@ use crate::sentence::SentenceSplitter;
 use crate::sink::AudioSink;
 use crate::types::{SynthesisRequest, TtsProvider};
 
+/// Lock-free handle that can immediately cancel an active [`SpeechStream`] from any task.
+#[derive(Debug, Clone)]
+pub struct CancelHandle {
+    cancelled: Arc<AtomicBool>,
+    sink_abort: AbortHandle,
+}
+
+impl CancelHandle {
+    /// Immediately cancels pending synthesis and aborts the sink playback task.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        self.sink_abort.abort();
+    }
+}
+
+/// Synchronization mode for [`SpeechStream`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StreamMode {
+    /// Wait for each completed sentence to finish synthesizing and draining to the sink
+    /// before `feed()` returns.
+    SyncSentence,
+    /// Prefetch sentences concurrently in the background and wait for all audio to finish
+    /// on `finish()` (default).
+    #[default]
+    SyncRun,
+    /// Prefetch sentences concurrently in the background and return immediately from `finish()`
+    /// while remaining audio continues playing in the background (can still be cut off via `cancel()`,
+    /// or awaited via `wait_closed()`).
+    AsyncQueue,
+}
+
 /// Configuration for [`SpeechStream`].
 #[derive(Debug, Clone)]
 pub struct SpeechStreamOptions {
-    /// Base request template (voice, speed, pitch, instructions, format).
+    /// Base request template (voice, speed, pitch, volume, instructions, format).
     pub template: SynthesisRequest,
     /// Minimum characters before splitting a sentence (default `20`).
     pub min_sentence_chars: usize,
     /// Number of sentences to prefetch concurrently ahead of playback (default `2`).
     pub prefetch: usize,
+    /// Synchronization mode (default [`StreamMode::SyncRun`]).
+    pub mode: StreamMode,
 }
 
 impl Default for SpeechStreamOptions {
@@ -34,8 +67,14 @@ impl Default for SpeechStreamOptions {
             template: SynthesisRequest::new(""),
             min_sentence_chars: 20,
             prefetch: 2,
+            mode: StreamMode::SyncRun,
         }
     }
+}
+
+struct QueuedSentence {
+    chunks: mpsc::Receiver<Result<AudioChunk>>,
+    done: Option<oneshot::Sender<Result<()>>>,
 }
 
 /// Pipelined streaming TTS orchestrator that accepts incremental text chunks (e.g. LLM tokens),
@@ -44,10 +83,12 @@ pub struct SpeechStream<P: TtsProvider + 'static> {
     provider: Arc<P>,
     template: SynthesisRequest,
     splitter: SentenceSplitter,
+    mode: StreamMode,
+    detached: bool,
     cancelled: Arc<AtomicBool>,
     // Bounded channel of per-sentence chunk receivers: bounds concurrency to `prefetch`
     // while strictly preserving sentence order in the sink task.
-    sentence_tx: Option<mpsc::Sender<mpsc::Receiver<Result<AudioChunk>>>>,
+    sentence_tx: Option<mpsc::Sender<QueuedSentence>>,
     sink_task: Option<JoinHandle<Result<()>>>,
 }
 
@@ -60,22 +101,52 @@ impl<P: TtsProvider + 'static> SpeechStream<P> {
         opts: SpeechStreamOptions,
     ) -> Self {
         let prefetch = opts.prefetch.max(1);
-        let (sentence_tx, mut sentence_rx) =
-            mpsc::channel::<mpsc::Receiver<Result<AudioChunk>>>(prefetch);
+        let (sentence_tx, mut sentence_rx) = mpsc::channel::<QueuedSentence>(prefetch);
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancel_sink = Arc::clone(&cancelled);
 
         let sink_task = tokio::spawn(async move {
-            while let Some(mut chunk_rx) = sentence_rx.recv().await {
+            while let Some(mut item) = sentence_rx.recv().await {
                 if cancel_sink.load(Ordering::Relaxed) {
+                    if let Some(done) = item.done {
+                        let _ = done.send(Err(Error::Cancelled));
+                    }
                     return Err(Error::Cancelled);
                 }
-                while let Some(item) = chunk_rx.recv().await {
+                while let Some(chunk_res) = item.chunks.recv().await {
                     if cancel_sink.load(Ordering::Relaxed) {
+                        if let Some(done) = item.done {
+                            let _ = done.send(Err(Error::Cancelled));
+                        }
                         return Err(Error::Cancelled);
                     }
-                    let chunk = item?;
-                    sink.write(chunk).await?;
+                    let chunk = match chunk_res {
+                        Ok(c) => c,
+                        Err(e) => {
+                            if let Some(done) = item.done {
+                                let _ = done.send(Err(Error::Provider {
+                                    provider: "stream",
+                                    message: e.to_string(),
+                                }));
+                            }
+                            return Err(e);
+                        }
+                    };
+                    if let Err(e) = sink.write(chunk).await {
+                        if let Some(done) = item.done {
+                            let _ = done.send(Err(Error::Playback(e.to_string())));
+                        }
+                        return Err(e);
+                    }
+                }
+                if let Some(done) = item.done {
+                    let drain_res = sink.drain().await;
+                    let notify_res = drain_res
+                        .as_ref()
+                        .map(|_| ())
+                        .map_err(|e| Error::Playback(e.to_string()));
+                    let _ = done.send(notify_res);
+                    drain_res?;
                 }
             }
             if cancel_sink.load(Ordering::Relaxed) {
@@ -89,6 +160,8 @@ impl<P: TtsProvider + 'static> SpeechStream<P> {
             provider,
             template: opts.template,
             splitter: SentenceSplitter::new(opts.min_sentence_chars),
+            mode: opts.mode,
+            detached: false,
             cancelled,
             sentence_tx: Some(sentence_tx),
             sink_task: Some(sink_task),
@@ -96,7 +169,7 @@ impl<P: TtsProvider + 'static> SpeechStream<P> {
     }
 
     /// Feeds an arbitrary text chunk (e.g. an LLM token) into the sentence splitter and schedules
-    /// any completed sentences for immediate background synthesis.
+    /// any completed sentences for synthesis.
     pub async fn feed(&mut self, text: &str) -> Result<()> {
         if self.cancelled.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
@@ -108,25 +181,63 @@ impl<P: TtsProvider + 'static> SpeechStream<P> {
         Ok(())
     }
 
-    /// Flushes any buffered partial sentence, waits for all queued synthesis & playback to complete,
-    /// and finalizes the sink.
-    pub async fn finish(mut self) -> Result<()> {
+    /// Flushes any buffered partial sentence and closes text input.
+    ///
+    /// - In [`StreamMode::SyncSentence`] and [`StreamMode::SyncRun`], waits until all audio has
+    ///   finished playing and the sink is finalized.
+    /// - In [`StreamMode::AsyncQueue`], returns immediately while audio continues playing in the
+    ///   background (call [`Self::cancel`] to cut it off or [`Self::wait_closed`] to await it).
+    pub async fn finish_in_place(&mut self) -> Result<()> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         if let Some(rest) = self.splitter.flush() {
             self.enqueue_sentence(rest).await?;
         }
         self.sentence_tx.take();
-        if let Some(handle) = self.sink_task.take() {
-            handle.await.map_err(|e| Error::Provider {
-                provider: "stream",
-                message: format!("sink task failed: {e}"),
-            })??;
+        if self.mode == StreamMode::AsyncQueue {
+            self.detached = true;
+            return Ok(());
         }
-        Ok(())
+        self.wait_closed().await
+    }
+
+    /// Consumes the stream, flushing any remaining text and finalizing according to [`StreamMode`].
+    pub async fn finish(mut self) -> Result<()> {
+        self.finish_in_place().await
+    }
+
+    /// Awaits completion of the background synthesis/playback task (useful after [`StreamMode::AsyncQueue`] `finish`).
+    pub async fn wait_closed(&mut self) -> Result<()> {
+        if let Some(handle) = self.sink_task.take() {
+            match handle.await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(Error::Cancelled)) if self.cancelled.load(Ordering::Relaxed) => Ok(()),
+                Ok(Err(e)) => Err(e),
+                Err(e) if e.is_cancelled() && self.cancelled.load(Ordering::Relaxed) => Ok(()),
+                Err(e) => Err(Error::Provider {
+                    provider: "stream",
+                    message: format!("sink task failed: {e}"),
+                }),
+            }
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Returns a lock-free [`CancelHandle`] that can abort this stream even while `feed()` is awaiting.
+    #[must_use]
+    pub fn cancel_handle(&self) -> Option<CancelHandle> {
+        self.sink_task.as_ref().map(|h| CancelHandle {
+            cancelled: Arc::clone(&self.cancelled),
+            sink_abort: h.abort_handle(),
+        })
     }
 
     /// Immediately cancels all pending synthesis and playback.
     pub fn cancel(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
+        self.detached = false;
         self.splitter.clear();
         self.sentence_tx.take();
         if let Some(handle) = self.sink_task.take() {
@@ -139,8 +250,20 @@ impl<P: TtsProvider + 'static> SpeechStream<P> {
             return Err(Error::Cancelled);
         };
         let (chunk_tx, chunk_rx) = mpsc::channel::<Result<AudioChunk>>(8);
+        let (done_tx, done_rx) = if self.mode == StreamMode::SyncSentence {
+            let (tx, rx) = oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+
         // Backpressure happens here once `prefetch` sentences are already queued/running.
-        tx.send(chunk_rx).await.map_err(|_| Error::Cancelled)?;
+        tx.send(QueuedSentence {
+            chunks: chunk_rx,
+            done: done_tx,
+        })
+        .await
+        .map_err(|_| Error::Cancelled)?;
 
         let provider = Arc::clone(&self.provider);
         let mut req = self.template.clone();
@@ -167,13 +290,17 @@ impl<P: TtsProvider + 'static> SpeechStream<P> {
                 }
             }
         });
+
+        if let Some(rx) = done_rx {
+            rx.await.map_err(|_| Error::Cancelled)??;
+        }
         Ok(())
     }
 }
 
 impl<P: TtsProvider + 'static> Drop for SpeechStream<P> {
     fn drop(&mut self) {
-        if self.sink_task.is_some() {
+        if !self.detached && self.sink_task.is_some() {
             self.cancel();
         }
     }
@@ -240,5 +367,56 @@ mod tests {
             *seen.lock().unwrap(),
             vec![b'A' as i16, b'B' as i16, b'C' as i16]
         );
+    }
+
+    #[tokio::test]
+    async fn sync_sentence_waits_for_each_sentence_during_feed() {
+        let seen = Arc::new(Mutex::new(Vec::<i16>::new()));
+        let seen_cb = Arc::clone(&seen);
+        let sink = CallbackSink::new(move |chunk: AudioChunk| {
+            seen_cb.lock().unwrap().push(chunk.samples[0]);
+            Ok(())
+        });
+
+        let mut stream = SpeechStream::new(
+            Arc::new(FakeProvider),
+            sink,
+            SpeechStreamOptions {
+                min_sentence_chars: 5,
+                mode: StreamMode::SyncSentence,
+                ..Default::default()
+            },
+        );
+        stream.feed("Alpha sentence one. ").await.unwrap();
+        // Must already have played before `feed` returned.
+        assert_eq!(*seen.lock().unwrap(), vec![b'A' as i16]);
+        stream.feed("Bravo final.").await.unwrap();
+        stream.finish().await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![b'A' as i16, b'B' as i16]);
+    }
+
+    #[tokio::test]
+    async fn async_queue_returns_early_and_finishes_in_background() {
+        let seen = Arc::new(Mutex::new(Vec::<i16>::new()));
+        let seen_cb = Arc::clone(&seen);
+        let sink = CallbackSink::new(move |chunk: AudioChunk| {
+            seen_cb.lock().unwrap().push(chunk.samples[0]);
+            Ok(())
+        });
+
+        let mut stream = SpeechStream::new(
+            Arc::new(FakeProvider),
+            sink,
+            SpeechStreamOptions {
+                min_sentence_chars: 5,
+                mode: StreamMode::AsyncQueue,
+                ..Default::default()
+            },
+        );
+        stream.feed("Alpha sentence one.").await.unwrap();
+        stream.finish_in_place().await.unwrap();
+        // Returns immediately while Alpha is still sleeping 30ms.
+        stream.wait_closed().await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![b'A' as i16]);
     }
 }

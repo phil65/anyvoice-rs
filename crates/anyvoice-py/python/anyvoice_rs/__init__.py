@@ -2,10 +2,18 @@
 
 from anyvoice_rs._anyvoice_rs import (
     Audio,
+    SpeechStream,
     VoiceClient,
     VoiceInfo,
     WordTiming,
     split_sentences,
 )
 
-__all__ = ["Audio", "VoiceClient", "VoiceInfo", "WordTiming", "split_sentences"]
+__all__ = [
+    "Audio",
+    "SpeechStream",
+    "VoiceClient",
+    "VoiceInfo",
+    "WordTiming",
+    "split_sentences",
+]

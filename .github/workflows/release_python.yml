@@ -36,6 +36,7 @@ jobs:
           working-directory: ${{ env.PACKAGE_DIR }}
           target: ${{ matrix.target }}
           manylinux: "2_28"
+          before-script-linux: yum install -y alsa-lib-devel pkgconfig
           args: --release --out dist -i python3.14
           sccache: "true"
 

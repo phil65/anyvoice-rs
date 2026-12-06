@@ -1,8 +1,7 @@
 //! Pluggable audio output sinks (in-memory buffer, WAV file, callback, optional cpal speaker).
 
 use std::path::{Path, PathBuf};
-#[cfg(feature = "playback")]
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
@@ -14,6 +13,11 @@ use crate::error::Result;
 pub trait AudioSink: Send {
     /// Accepts one audio chunk with explicit [`AudioFormat`].
     async fn write(&mut self, chunk: AudioChunk) -> Result<()>;
+
+    /// Waits until all audio written so far has been played/flushed (used by `StreamMode::SyncSentence`).
+    async fn drain(&mut self) -> Result<()> {
+        Ok(())
+    }
 
     /// Called once all chunks have been written (flush buffers, finalize file headers, drain audio).
     async fn finish(&mut self) -> Result<()> {
@@ -49,6 +53,43 @@ impl AudioSink for MemorySink {
         match &mut self.audio {
             Some(acc) => acc.append(&next),
             None => self.audio = Some(next),
+        }
+        Ok(())
+    }
+}
+
+/// Thread-safe handle to a [`MemorySink`] so callers can read accumulated audio after a stream finishes.
+#[derive(Debug, Clone, Default)]
+pub struct SharedMemorySink {
+    inner: Arc<Mutex<MemorySink>>,
+}
+
+impl SharedMemorySink {
+    /// Creates an empty shared memory sink.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clones out the audio accumulated so far.
+    #[must_use]
+    pub fn snapshot(&self) -> Audio {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .audio
+            .clone()
+            .unwrap_or_else(|| Audio::new(Vec::new(), AudioFormat::PCM_24KHZ_MONO))
+    }
+}
+
+#[async_trait]
+impl AudioSink for SharedMemorySink {
+    async fn write(&mut self, chunk: AudioChunk) -> Result<()> {
+        let next = Audio::with_timings(chunk.samples, chunk.format, chunk.timings);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut guard.audio {
+            Some(acc) => acc.append(&next),
+            None => guard.audio = Some(next),
         }
         Ok(())
     }
@@ -123,6 +164,8 @@ where
 #[cfg(feature = "playback")]
 pub struct SpeakerSink {
     tx: Option<std::sync::mpsc::SyncSender<Vec<f32>>>,
+    queue: Arc<Mutex<std::collections::VecDeque<f32>>>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
     device_format: AudioFormat,
     handle: Option<std::thread::JoinHandle<Result<()>>>,
 }
@@ -132,7 +175,7 @@ impl SpeakerSink {
     /// Opens the system default audio output device for streaming playback.
     pub fn open_default() -> Result<Self> {
         use std::collections::VecDeque;
-        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
 
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
@@ -150,6 +193,10 @@ impl SpeakerSink {
         let device_format = AudioFormat::new(sample_rate, channels);
 
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(32);
+        let queue = Arc::new(Mutex::new(VecDeque::<f32>::new()));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let queue_bg = Arc::clone(&queue);
+        let cancelled_bg = Arc::clone(&cancelled);
         let ready = Arc::new((Mutex::new(None::<Result<()>>), std::sync::Condvar::new()));
         let ready_bg = Arc::clone(&ready);
 
@@ -157,13 +204,16 @@ impl SpeakerSink {
             .name("anyvoice-speaker".into())
             .spawn(move || -> Result<()> {
                 let config: cpal::StreamConfig = supported.into();
-                let queue = Arc::new(Mutex::new(VecDeque::<f32>::new()));
-                let q_cb = Arc::clone(&queue);
-                let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let q_cb = Arc::clone(&queue_bg);
+                let c_cb = Arc::clone(&cancelled_bg);
 
                 let stream_res = device.build_output_stream(
                     &config,
                     move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                        if c_cb.load(Ordering::Relaxed) {
+                            data.fill(0.0);
+                            return;
+                        }
                         let mut q = q_cb.lock().unwrap_or_else(|e| e.into_inner());
                         for sample in data.iter_mut() {
                             *sample = q.pop_front().unwrap_or(0.0);
@@ -198,19 +248,31 @@ impl SpeakerSink {
                 };
 
                 while let Ok(buf) = rx.recv() {
-                    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-                    q.extend(buf);
-                }
-                finished.store(true, std::sync::atomic::Ordering::Relaxed);
-                // Drain remaining audio smoothly before dropping stream.
-                loop {
-                    let empty = queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-                    if empty {
+                    if cancelled_bg.load(Ordering::Relaxed) {
                         break;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    let mut q = queue_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    q.extend(buf);
                 }
-                std::thread::sleep(std::time::Duration::from_millis(40));
+                if !cancelled_bg.load(Ordering::Relaxed) {
+                    // Drain remaining audio smoothly before dropping stream.
+                    loop {
+                        if cancelled_bg.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let empty = queue_bg
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_empty();
+                        if empty {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                    if !cancelled_bg.load(Ordering::Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_millis(40));
+                    }
+                }
                 drop(stream);
                 Ok(())
             })?;
@@ -223,9 +285,29 @@ impl SpeakerSink {
 
         Ok(Self {
             tx: Some(tx),
+            queue,
+            cancelled,
             device_format,
             handle: Some(handle),
         })
+    }
+
+    /// Immediately silences and discards any queued audio.
+    pub fn abort(&mut self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.tx.take();
+    }
+}
+
+#[cfg(feature = "playback")]
+impl Drop for SpeakerSink {
+    fn drop(&mut self) {
+        // Dropping before `finish()` means cancellation/abort: cut off buffered audio immediately.
+        if self.tx.is_some() {
+            self.abort();
+        }
     }
 }
 
@@ -247,6 +329,23 @@ impl AudioSink for SpeakerSink {
             .await
             .map_err(|e| crate::error::Error::Playback(format!("speaker send join error: {e}")))?
             .map_err(|_| crate::error::Error::Playback("speaker thread closed".into()))?;
+        Ok(())
+    }
+
+    async fn drain(&mut self) -> Result<()> {
+        let queue = Arc::clone(&self.queue);
+        let cancelled = Arc::clone(&self.cancelled);
+        tokio::task::spawn_blocking(move || {
+            while !cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                let empty = queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                if empty {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        })
+        .await
+        .map_err(|e| crate::error::Error::Playback(format!("speaker drain join error: {e}")))?;
         Ok(())
     }
 

@@ -1,3 +1,9 @@
+from types import TracebackType
+from typing import Literal, Self
+
+StreamMode = Literal["sync_sentence", "sync_run", "async_queue"]
+SinkKind = Literal["speaker", "wav", "memory"]
+
 class WordTiming:
     text: str
     offset_ms: int
@@ -21,6 +27,21 @@ class Audio:
     def to_vtt(self, words_per_cue: int = 6) -> str: ...
     def write_wav(self, path: str) -> None: ...
 
+class SpeechStream:
+    mode: StreamMode
+    async def __aenter__(self) -> Self: ...
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: TracebackType | None = None,
+    ) -> None: ...
+    async def feed(self, text: str) -> None: ...
+    async def finish(self) -> None: ...
+    async def wait_closed(self) -> None: ...
+    async def cancel(self) -> None: ...
+    def audio(self) -> Audio | None: ...
+
 class VoiceClient:
     provider_id: str
     @staticmethod
@@ -42,6 +63,22 @@ class VoiceClient:
         voice: str | None = None,
     ) -> VoiceClient: ...
     def with_cache(self, cache_dir: str) -> VoiceClient: ...
+    def stream(
+        self,
+        *,
+        sink: SinkKind = "speaker",
+        wav_path: str | None = None,
+        mode: StreamMode = "sync_run",
+        min_sentence_chars: int = 20,
+        prefetch: int = 2,
+        voice: str | None = None,
+        speed: float | None = None,
+        pitch: float | None = None,
+        volume: float | None = None,
+        instructions: str | None = None,
+        sample_rate: int | None = None,
+        channels: int | None = None,
+    ) -> SpeechStream: ...
     async def synthesize(
         self,
         text: str,
@@ -49,6 +86,7 @@ class VoiceClient:
         voice: str | None = None,
         speed: float | None = None,
         pitch: float | None = None,
+        volume: float | None = None,
         instructions: str | None = None,
         sample_rate: int | None = None,
         channels: int | None = None,

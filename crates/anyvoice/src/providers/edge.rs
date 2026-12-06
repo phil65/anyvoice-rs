@@ -117,10 +117,11 @@ impl EdgeProvider {
         let voice = req.voice.as_deref().unwrap_or(&self.default_voice);
         let rate = format_rate(req.speed.unwrap_or(1.0));
         let pitch = format_pitch(req.pitch.unwrap_or(0.0));
+        let volume = format_volume(req.volume.unwrap_or(1.0));
         let escaped = xml_escape(&strip_control_chars(&req.text));
         let ssml = format!(
             "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>\
-             <voice name='{voice}'><prosody pitch='{pitch}' rate='{rate}' volume='+0%'>{escaped}</prosody></voice></speak>"
+             <voice name='{voice}'><prosody pitch='{pitch}' rate='{rate}' volume='{volume}'>{escaped}</prosody></voice></speak>"
         );
         let request_id = Uuid::new_v4().simple().to_string();
         let ssml_msg = format!(
@@ -293,12 +294,21 @@ fn format_rate(speed: f32) -> String {
     }
 }
 
-fn format_pitch(pitch_pct: f32) -> String {
-    let hz = pitch_pct.clamp(-50.0, 50.0).round() as i32;
+fn format_pitch(pitch_hz: f32) -> String {
+    let hz = pitch_hz.clamp(-100.0, 100.0).round() as i32;
     if hz >= 0 {
         format!("+{hz}Hz")
     } else {
         format!("{hz}Hz")
+    }
+}
+
+fn format_volume(volume: f32) -> String {
+    let pct = ((volume.clamp(0.0, 2.0) - 1.0) * 100.0).round() as i32;
+    if pct >= 0 {
+        format!("+{pct}%")
+    } else {
+        format!("{pct}%")
     }
 }
 
@@ -385,6 +395,11 @@ mod tests {
         assert_eq!(format_rate(1.0), "+0%");
         assert_eq!(format_rate(1.25), "+25%");
         assert_eq!(format_rate(0.8), "-20%");
+        assert_eq!(format_volume(1.0), "+0%");
+        assert_eq!(format_volume(1.5), "+50%");
+        assert_eq!(format_volume(0.5), "-50%");
+        assert_eq!(format_pitch(25.0), "+25Hz");
+        assert_eq!(format_pitch(-25.0), "-25Hz");
         assert_eq!(xml_escape("a < b & 'c'"), "a &lt; b &amp; &apos;c&apos;");
     }
 }

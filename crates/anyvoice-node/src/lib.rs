@@ -73,6 +73,7 @@ pub struct SynthesizeOptions {
     pub voice: Option<String>,
     pub speed: Option<f64>,
     pub pitch: Option<f64>,
+    pub volume: Option<f64>,
     pub instructions: Option<String>,
     pub sample_rate: Option<u32>,
     pub channels: Option<u32>,
@@ -291,6 +292,9 @@ fn build_request(text: String, opts: Option<SynthesizeOptions>) -> SynthesisRequ
         }
         if let Some(p) = o.pitch {
             req = req.pitch(p as f32);
+        }
+        if let Some(vol) = o.volume {
+            req = req.volume(vol as f32);
         }
         if let Some(i) = o.instructions {
             req = req.instructions(i);

@@ -61,6 +61,12 @@ impl<P: TtsProvider> CachedProvider<P> {
                 .as_bytes(),
         );
         h.update(b"\0");
+        h.update(
+            req.volume
+                .map_or(String::new(), |v| format!("{v:.4}"))
+                .as_bytes(),
+        );
+        h.update(b"\0");
         h.update(req.instructions.as_deref().unwrap_or("").as_bytes());
         h.update(b"\0");
         if let Some(fmt) = req.format {

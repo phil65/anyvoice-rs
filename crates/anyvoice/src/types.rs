@@ -21,8 +21,10 @@ pub struct SynthesisRequest {
     pub voice: Option<String>,
     /// Optional speech rate multiplier (`1.0` = normal, `0.25..=4.0`).
     pub speed: Option<f32>,
-    /// Optional pitch adjustment in percent (`0.0` = default, e.g. `+10.0` or `-10.0`).
+    /// Optional pitch adjustment in Hz (`0.0` = default, e.g. `+10.0` or `-10.0`).
     pub pitch: Option<f32>,
+    /// Optional volume multiplier (`1.0` = normal, `0.0..=2.0`).
+    pub volume: Option<f32>,
     /// Optional natural-language delivery instructions (e.g. OpenAI `gpt-4o-mini-tts`).
     pub instructions: Option<String>,
     /// Optional desired output format (provider converts/resamples if needed).
@@ -38,6 +40,7 @@ impl SynthesisRequest {
             voice: None,
             speed: None,
             pitch: None,
+            volume: None,
             instructions: None,
             format: None,
         }
@@ -57,10 +60,17 @@ impl SynthesisRequest {
         self
     }
 
-    /// Sets the pitch shift in percent (`0.0` = neutral).
+    /// Sets the pitch shift in Hz (`0.0` = neutral).
     #[must_use]
     pub fn pitch(mut self, pitch: f32) -> Self {
         self.pitch = Some(pitch);
+        self
+    }
+
+    /// Sets the volume multiplier (`1.0` = normal, `0.0..=2.0`).
+    #[must_use]
+    pub fn volume(mut self, volume: f32) -> Self {
+        self.volume = Some(volume);
         self
     }
 

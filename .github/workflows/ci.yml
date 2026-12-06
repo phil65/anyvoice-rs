@@ -73,6 +73,8 @@ jobs:
         python: ["3.14", "3.15"]
     steps:
       - uses: actions/checkout@v7
+      - name: Install ALSA dev headers (for playback feature)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
