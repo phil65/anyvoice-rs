@@ -56,18 +56,23 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Two installs, each by its path: `python3.14` would resolve to the free-threaded one
       - uses: actions/setup-python@v7
+        id: py
         with:
-          python-version: |
-            3.14
-            3.14t
+          python-version: "3.14"
+
+      - uses: actions/setup-python@v7
+        id: py-ft
+        with:
+          python-version: "3.14t"
 
       - name: Build wheel
         uses: PyO3/maturin-action@v1
         with:
           working-directory: ${{ env.PACKAGE_DIR }}
           target: ${{ matrix.target }}
-          args: --release --out dist -i python3.14 python3.14t
+          args: --release --out dist -i ${{ steps.py.outputs.python-path }} ${{ steps.py-ft.outputs.python-path }}
           sccache: "true"
 
       - name: Upload wheel
@@ -81,18 +86,23 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Two installs, each by its path: `python3.14` would resolve to the free-threaded one
       - uses: actions/setup-python@v7
+        id: py
         with:
-          python-version: |
-            3.14
-            3.14t
+          python-version: "3.14"
+
+      - uses: actions/setup-python@v7
+        id: py-ft
+        with:
+          python-version: "3.14t"
 
       - name: Build wheel
         uses: PyO3/maturin-action@v1
         with:
           working-directory: ${{ env.PACKAGE_DIR }}
           target: x64
-          args: --release --out dist -i python3.14 python3.14t
+          args: --release --out dist -i ${{ steps.py.outputs.python-path }} ${{ steps.py-ft.outputs.python-path }}
           # No sccache on Windows: it passes the full rustc arg list and hits os error 206.
           sccache: "false"
 
@@ -158,7 +168,8 @@ jobs:
           "$PY" -m pip install --quiet pytest pytest-asyncio
           # The wheelhouse has an abi3 and a free-threaded wheel: pip picks the one this
           # interpreter can load
-          "$PY" -m pip install --quiet --no-index --find-links wheelhouse anyvoice-rs
+          "$PY" -m pip install --quiet --no-index --no-deps --find-links wheelhouse anyvoice-rs
+          "$PY" -m pip install --quiet anyvoice-rs  # Its dependencies (the wheel is installed)
           # Run from the tests dir so the installed wheel is imported, not the source tree.
           cd "$PACKAGE_DIR/tests" && "../../../$PY" -m pytest -q -o asyncio_mode=auto -o asyncio_default_fixture_loop_scope=function -p no:cacheprovider
 
