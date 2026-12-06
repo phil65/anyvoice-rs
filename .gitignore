@@ -10,6 +10,9 @@ node_modules/
 *.tgz
 crates/anyvoice-node/index.js
 crates/anyvoice-node/index.d.ts
+crates/anyvoice-node/README.md
+crates/anyvoice-node/npm/
+crates/anyvoice-node/artifacts/
 dist/
 __pycache__/
 *.pyc

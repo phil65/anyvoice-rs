@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+readme = "../../README.md"
 
 [[bin]]
 name = "anyvoice"
@@ -17,7 +18,7 @@ default = []
 playback = ["anyvoice/playback"]
 
 [dependencies]
-anyvoice = { path = "../anyvoice" }
+anyvoice = { version = "0.1.0", path = "../anyvoice" }
 async-trait.workspace = true
 clap.workspace = true
 serde_json.workspace = true
