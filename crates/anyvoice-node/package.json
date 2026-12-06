@@ -1,0 +1,31 @@
+{
+  "name": "@phil65/anyvoice",
+  "version": "0.1.0",
+  "description": "Fast native Rust Text-to-Speech bindings for Node.js & Bun (Edge TTS, OpenAI, ElevenLabs, word timings, disk cache)",
+  "license": "MIT",
+  "author": "Philipp Temminghoff",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/phil65/anyvoice-rs.git",
+    "directory": "crates/anyvoice-node"
+  },
+  "main": "index.js",
+  "types": "index.d.ts",
+  "napi": {
+    "binaryName": "anyvoice",
+    "targets": [
+      "x86_64-unknown-linux-gnu",
+      "aarch64-unknown-linux-gnu",
+      "x86_64-apple-darwin",
+      "aarch64-apple-darwin",
+      "x86_64-pc-windows-msvc"
+    ]
+  },
+  "scripts": {
+    "build": "napi build --platform --release",
+    "build:debug": "napi build --platform"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^3.0.0"
+  }
+}

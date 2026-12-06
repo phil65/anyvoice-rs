@@ -1,0 +1,41 @@
+[package]
+name = "anyvoice"
+description = "Unified async Rust Text-to-Speech library with streaming, pipelined sentence synthesis, word timings, disk caching, and multiple providers (OpenAI, Edge TTS, ElevenLabs)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords = ["tts", "speech", "audio", "openai", "edge-tts"]
+categories = ["multimedia::audio", "asynchronous"]
+
+[features]
+default = ["openai", "edge", "elevenlabs"]
+openai = ["dep:reqwest"]
+edge = ["dep:reqwest", "dep:tokio-tungstenite", "dep:http", "dep:url", "dep:chrono", "dep:rand"]
+elevenlabs = ["dep:reqwest"]
+playback = ["dep:cpal"]
+all = ["openai", "edge", "elevenlabs", "playback"]
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+chrono = { workspace = true, optional = true }
+cpal = { workspace = true, optional = true }
+futures.workspace = true
+hex.workspace = true
+http = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+symphonia.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite = { workspace = true, optional = true }
+tracing.workspace = true
+url = { workspace = true, optional = true }
+uuid.workspace = true

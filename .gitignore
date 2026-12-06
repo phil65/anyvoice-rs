@@ -1,0 +1,15 @@
+/target
+**/*.rs.bk
+*.swp
+.DS_Store
+node_modules/
+*.node
+*.tgz
+dist/
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.wav
+*.mp3

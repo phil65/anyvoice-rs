@@ -1,0 +1,30 @@
+[build-system]
+requires = ["maturin>=1.16,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "anyvoice-rs"
+description = "Async Rust-backed Text-to-Speech for Python (Edge TTS, OpenAI, ElevenLabs, word timings, disk cache)"
+readme = "../../README.md"
+license = "MIT"
+requires-python = ">=3.14"
+dynamic = ["version"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/phil65/anyvoice-rs"
+Repository = "https://github.com/phil65/anyvoice-rs"
+
+[tool.maturin]
+features = ["pyo3/extension-module"]
+python-source = "python"
+module-name = "anyvoice_rs._anyvoice_rs"

@@ -1,0 +1,27 @@
+//! Unified async Text-to-Speech library with explicit audio formats, word timings,
+//! pipelined sentence streaming, content-addressed disk caching, and multiple providers.
+
+pub mod audio;
+pub mod cache;
+pub mod error;
+pub mod providers;
+pub mod sentence;
+pub mod sink;
+pub mod stream;
+pub mod types;
+
+pub use audio::{Audio, AudioChunk, AudioFormat, WordTiming, decode_audio_bytes, encode_wav};
+pub use cache::CachedProvider;
+pub use error::{Error, Result};
+#[cfg(feature = "edge")]
+pub use providers::EdgeProvider;
+#[cfg(feature = "elevenlabs")]
+pub use providers::ElevenLabsProvider;
+#[cfg(feature = "openai")]
+pub use providers::OpenAiProvider;
+pub use sentence::{SentenceSplitter, split_sentences};
+#[cfg(feature = "playback")]
+pub use sink::SpeakerSink;
+pub use sink::{AudioSink, CallbackSink, MemorySink, WavFileSink};
+pub use stream::{SpeechStream, SpeechStreamOptions};
+pub use types::{AudioStream, Gender, SynthesisRequest, TtsProvider, VoiceInfo};
