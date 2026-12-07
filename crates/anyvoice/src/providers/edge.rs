@@ -4,7 +4,7 @@
 //! `WordBoundary` timestamp extraction, `symphonia` MP3-to-PCM decoding, and live voice discovery.
 
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -194,14 +194,23 @@ impl TtsProvider for EdgeProvider {
         if req.text.trim().is_empty() {
             return Err(Error::InvalidInput("text must not be empty".into()));
         }
-        match self.synthesize_once(req).await {
-            Ok(audio) => Ok(audio),
-            Err(Error::WebSocket(_)) => {
-                // Retry once after potential clock-skew adjustment from initial 403 Date header.
-                self.synthesize_once(req).await
+        // Retry transient WebSocket errors (e.g. clock-skew 403 Date adjustments or
+        // `Connection reset by peer` from Microsoft Edge endpoints) with backoff.
+        const BACKOFF_MS: [u64; 3] = [250, 750, 1500];
+        let mut last_err = None;
+        for attempt in 0..=BACKOFF_MS.len() {
+            match self.synthesize_once(req).await {
+                Ok(audio) => return Ok(audio),
+                Err(err @ Error::WebSocket(_)) => {
+                    last_err = Some(err);
+                    if let Some(&delay_ms) = BACKOFF_MS.get(attempt) {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => Err(e),
         }
+        Err(last_err.unwrap_or_else(|| Error::WebSocket("Edge TTS failed after retries".into())))
     }
 
     async fn list_voices(&self) -> Result<Vec<VoiceInfo>> {
