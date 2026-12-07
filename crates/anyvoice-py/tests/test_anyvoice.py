@@ -24,6 +24,8 @@ def test_client_construction(tmp_path: Path) -> None:
     cached = edge.with_cache(str(tmp_path / "cache"))
     assert cached.provider_id == "edge"
 
+    openrouter = VoiceClient.openrouter(api_key="test", model="hexgrad/kokoro-82m")
+    assert openrouter.provider_id == "openrouter"
     gemini = VoiceClient.gemini(api_key="test", voice="Kore")
     assert gemini.provider_id == "gemini"
     cartesia = VoiceClient.cartesia(api_key="test", model="sonic-3")

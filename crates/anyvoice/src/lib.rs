@@ -28,6 +28,8 @@ pub use providers::ElevenLabsProvider;
 pub use providers::GeminiProvider;
 #[cfg(feature = "openai")]
 pub use providers::OpenAiProvider;
+#[cfg(feature = "openrouter")]
+pub use providers::{OpenRouterModel, OpenRouterProvider};
 pub use sentence::{SentenceSplitter, split_sentences};
 #[cfg(feature = "playback")]
 pub use sink::SpeakerSink;

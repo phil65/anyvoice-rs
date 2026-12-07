@@ -22,6 +22,7 @@ test("VoiceClient exposes providerId and withCache", () => {
   const cached = edge.withCache(path.join(os.tmpdir(), "anyvoice-node-cache-unit"));
   assert.equal(cached.providerId, "edge");
 
+  assert.equal(VoiceClient.openrouter({ apiKey: "test", model: "hexgrad/kokoro-82m" }).providerId, "openrouter");
   assert.equal(VoiceClient.gemini({ apiKey: "test", voice: "Kore" }).providerId, "gemini");
   assert.equal(VoiceClient.cartesia({ apiKey: "test", model: "sonic-3" }).providerId, "cartesia");
   assert.equal(VoiceClient.deepgram({ apiKey: "test", voice: "aura-2-orion-en" }).providerId, "deepgram");

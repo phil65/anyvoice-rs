@@ -106,7 +106,10 @@ impl<P: TtsProvider + 'static> SpeechStream<P> {
         let cancel_sink = Arc::clone(&cancelled);
 
         let sink_task = tokio::spawn(async move {
+            // Audio written so far (µs): each sentence's timings are shifted by where it starts.
+            let mut written_us: u64 = 0;
             while let Some(mut item) = sentence_rx.recv().await {
+                let sentence_start_ms = written_us / 1000;
                 if cancel_sink.load(Ordering::Relaxed) {
                     if let Some(done) = item.done {
                         let _ = done.send(Err(Error::Cancelled));
@@ -120,7 +123,7 @@ impl<P: TtsProvider + 'static> SpeechStream<P> {
                         }
                         return Err(Error::Cancelled);
                     }
-                    let chunk = match chunk_res {
+                    let mut chunk = match chunk_res {
                         Ok(c) => c,
                         Err(e) => {
                             if let Some(done) = item.done {
@@ -132,6 +135,10 @@ impl<P: TtsProvider + 'static> SpeechStream<P> {
                             return Err(e);
                         }
                     };
+                    for timing in &mut chunk.timings {
+                        timing.offset_ms = timing.offset_ms.saturating_add(sentence_start_ms);
+                    }
+                    written_us = written_us.saturating_add(chunk.duration().as_micros() as u64);
                     if let Err(e) = sink.write(chunk).await {
                         if let Some(done) = item.done {
                             let _ = done.send(Err(Error::Playback(e.to_string())));
@@ -313,9 +320,9 @@ mod tests {
     use async_trait::async_trait;
 
     use super::*;
-    use crate::audio::{Audio, AudioFormat};
-    use crate::sink::CallbackSink;
-    use crate::types::VoiceInfo;
+    use crate::audio::{Audio, AudioFormat, WordTiming};
+    use crate::sink::{CallbackSink, SharedMemorySink};
+    use crate::types::{AudioStream, VoiceInfo};
 
     struct FakeProvider;
 
@@ -338,6 +345,62 @@ mod tests {
         async fn list_voices(&self) -> Result<Vec<VoiceInfo>> {
             Ok(vec![])
         }
+    }
+
+    /// Streams each sentence as two 100 ms chunks; the timing of its only word arrives with
+    /// the second chunk, as providers report words after their audio.
+    struct LateTimingsProvider;
+
+    #[async_trait]
+    impl TtsProvider for LateTimingsProvider {
+        fn id(&self) -> &'static str {
+            "late"
+        }
+
+        async fn synthesize(&self, _req: &SynthesisRequest) -> Result<Audio> {
+            unreachable!("only streamed")
+        }
+
+        async fn synthesize_stream(&self, req: &SynthesisRequest) -> Result<AudioStream> {
+            let format = AudioFormat::PCM_24KHZ_MONO;
+            let first = AudioChunk::new(vec![0; 2400], format);
+            let mut second = AudioChunk::new(vec![0; 2400], format);
+            second.timings = vec![WordTiming {
+                text: req.text.trim().to_string(),
+                offset_ms: 50,
+                duration_ms: 100,
+                estimated: false,
+            }];
+            Ok(Box::pin(futures::stream::iter([Ok(first), Ok(second)])))
+        }
+
+        async fn list_voices(&self) -> Result<Vec<VoiceInfo>> {
+            Ok(vec![])
+        }
+    }
+
+    #[tokio::test]
+    async fn timings_count_from_where_each_sentence_starts() {
+        let sink = SharedMemorySink::new();
+        let mut stream = SpeechStream::new(
+            Arc::new(LateTimingsProvider),
+            sink.clone(),
+            SpeechStreamOptions {
+                min_sentence_chars: 3,
+                ..Default::default()
+            },
+        );
+        stream.feed("One. Two.").await.unwrap();
+        stream.finish().await.unwrap();
+
+        let audio = sink.snapshot();
+        assert_eq!(audio.duration_ms(), 400);
+        let offsets: Vec<_> = audio
+            .timings
+            .iter()
+            .map(|t| (t.text.as_str(), t.offset_ms))
+            .collect();
+        assert_eq!(offsets, vec![("One.", 50), ("Two.", 250)]);
     }
 
     #[tokio::test]

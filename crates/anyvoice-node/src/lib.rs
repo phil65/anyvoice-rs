@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use anyvoice::{
     Audio, AudioStream, CachedProvider, CartesiaProvider, DeepgramProvider, EdgeProvider,
-    ElevenLabsProvider, GeminiProvider, OpenAiProvider, SynthesisRequest, TtsProvider, VoiceInfo,
+    ElevenLabsProvider, GeminiProvider, OpenAiProvider, OpenRouterProvider, SynthesisRequest,
+    TtsProvider, VoiceInfo,
 };
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -54,6 +55,14 @@ pub struct JsVoiceInfo {
 
 #[napi(object)]
 pub struct OpenAiOptions {
+    pub api_key: Option<String>,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub voice: Option<String>,
+}
+
+#[napi(object)]
+pub struct OpenRouterOptions {
     pub api_key: Option<String>,
     pub base_url: Option<String>,
     pub model: Option<String>,
@@ -163,6 +172,33 @@ impl VoiceClient {
                 OpenAiProvider::new("local")
             }
             None => OpenAiProvider::from_env().map_err(to_napi_err)?,
+        };
+        if let Some(u) = opts.base_url {
+            p = p.with_base_url(u);
+        }
+        if let Some(m) = opts.model {
+            p = p.with_model(m);
+        }
+        if let Some(v) = opts.voice {
+            p = p.with_default_voice(v);
+        }
+        Ok(Self {
+            provider: Arc::new(p),
+        })
+    }
+
+    /// Creates an OpenRouter TTS client (`OPENROUTER_API_KEY`).
+    #[napi(factory)]
+    pub fn openrouter(opts: Option<OpenRouterOptions>) -> Result<Self> {
+        let opts = opts.unwrap_or(OpenRouterOptions {
+            api_key: None,
+            base_url: None,
+            model: None,
+            voice: None,
+        });
+        let mut p = match opts.api_key {
+            Some(k) => OpenRouterProvider::new(k),
+            None => OpenRouterProvider::from_env().map_err(to_napi_err)?,
         };
         if let Some(u) = opts.base_url {
             p = p.with_base_url(u);

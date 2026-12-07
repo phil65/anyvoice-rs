@@ -4,14 +4,15 @@ use std::sync::Arc;
 
 use anyvoice::{
     CachedProvider, CartesiaProvider, DeepgramProvider, EdgeProvider, ElevenLabsProvider,
-    GeminiProvider, OpenAiProvider, SynthesisRequest, TtsProvider,
+    GeminiProvider, OpenAiProvider, OpenRouterProvider, SynthesisRequest, TtsProvider,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ProviderKind {
     Edge,
     Openai,
+    Openrouter,
     Elevenlabs,
     Gemini,
     Cartesia,
@@ -22,7 +23,7 @@ enum ProviderKind {
 #[command(
     name = "anyvoice",
     version,
-    about = "Fast Rust TTS CLI (Edge TTS, OpenAI, ElevenLabs, Gemini, Cartesia, Deepgram)"
+    about = "Fast Rust TTS CLI (Edge TTS, OpenAI, OpenRouter, ElevenLabs, Gemini, Cartesia, Deepgram)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -44,7 +45,7 @@ enum Command {
         /// Voice ID or name.
         #[arg(short, long)]
         voice: Option<String>,
-        /// Model name (OpenAI / ElevenLabs).
+        /// Model name (OpenAI / OpenRouter / ElevenLabs / Gemini / Cartesia).
         #[arg(short, long)]
         model: Option<String>,
         /// Custom API base URL (e.g. local Kokoro-FastAPI or Speaches).
@@ -76,10 +77,30 @@ enum Command {
     Voices {
         #[arg(short, long, value_enum, default_value_t = ProviderKind::Edge)]
         provider: ProviderKind,
+        /// Model name (used by providers with per-model voices, e.g. OpenRouter).
+        #[arg(short, long)]
+        model: Option<String>,
+        /// Custom API base URL.
+        #[arg(long)]
+        base_url: Option<String>,
         /// Filter voices whose locale starts with this prefix (e.g. "en-", "de-").
         #[arg(long)]
         locale: Option<String>,
         /// Case-insensitive substring filter on voice ID or name.
+        #[arg(long)]
+        search: Option<String>,
+        /// Print JSON array.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List available speech models from a provider (e.g. OpenRouter).
+    Models {
+        #[arg(short, long, value_enum, default_value_t = ProviderKind::Openrouter)]
+        provider: ProviderKind,
+        /// Custom API base URL.
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Case-insensitive substring filter on model ID or name.
         #[arg(long)]
         search: Option<String>,
         /// Print JSON array.
@@ -126,6 +147,19 @@ fn build_provider(
             } else {
                 OpenAiProvider::from_env()?
             };
+            if let Some(u) = base_url {
+                p = p.with_base_url(u);
+            }
+            if let Some(m) = model {
+                p = p.with_model(m);
+            }
+            if let Some(v) = voice {
+                p = p.with_default_voice(v);
+            }
+            Ok(Arc::new(p))
+        }
+        ProviderKind::Openrouter => {
+            let mut p = OpenRouterProvider::from_env()?;
             if let Some(u) = base_url {
                 p = p.with_base_url(u);
             }
@@ -314,11 +348,26 @@ async fn run() -> anyvoice::Result<()> {
         }
         Command::Voices {
             provider,
+            model,
+            base_url,
             locale,
             search,
             json,
         } => {
-            let p = build_provider(provider, None, None, None)?;
+            let p: Arc<dyn TtsProvider> = if provider == ProviderKind::Openrouter {
+                // OpenRouter's /models endpoint does not require an API key.
+                let mut or =
+                    OpenRouterProvider::from_env().unwrap_or_else(|_| OpenRouterProvider::new(""));
+                if let Some(u) = base_url.as_deref() {
+                    or = or.with_base_url(u);
+                }
+                if let Some(m) = model.as_deref() {
+                    or = or.with_model(m);
+                }
+                Arc::new(or)
+            } else {
+                build_provider(provider, None, model.as_deref(), base_url.as_deref())?
+            };
             let mut voices = p.list_voices().await?;
             if let Some(loc) = locale {
                 let loc_l = loc.to_ascii_lowercase();
@@ -346,6 +395,39 @@ async fn run() -> anyvoice::Result<()> {
                         v.gender,
                         v.name
                     );
+                }
+            }
+        }
+        Command::Models {
+            provider,
+            base_url,
+            search,
+            json,
+        } => {
+            if provider != ProviderKind::Openrouter {
+                return Err(anyvoice::Error::InvalidInput(format!(
+                    "listing speech models is currently only supported for openrouter (got {:?})",
+                    provider
+                )));
+            }
+            let mut or =
+                OpenRouterProvider::from_env().unwrap_or_else(|_| OpenRouterProvider::new(""));
+            if let Some(u) = base_url.as_deref() {
+                or = or.with_base_url(u);
+            }
+            let mut models = or.list_models().await?;
+            if let Some(q) = search {
+                let ql = q.to_ascii_lowercase();
+                models.retain(|m| {
+                    m.id.to_ascii_lowercase().contains(&ql)
+                        || m.name.to_ascii_lowercase().contains(&ql)
+                });
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&models)?);
+            } else {
+                for m in models {
+                    println!("{:<44} {:>4} voices  {}", m.id, m.voice_count, m.name);
                 }
             }
         }
@@ -390,4 +472,75 @@ async fn run() -> anyvoice::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_openrouter_cli_commands() {
+        let cli = Cli::try_parse_from([
+            "anyvoice",
+            "synthesize",
+            "hello",
+            "-p",
+            "openrouter",
+            "-m",
+            "hexgrad/kokoro-82m",
+            "-v",
+            "af_heart",
+            "--base-url",
+            "https://example.test/v1",
+            "--instructions",
+            "cheerful",
+            "-o",
+            "out.wav",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Synthesize {
+                provider,
+                model,
+                voice,
+                base_url,
+                instructions,
+                ..
+            } => {
+                assert_eq!(provider, ProviderKind::Openrouter);
+                assert_eq!(model.as_deref(), Some("hexgrad/kokoro-82m"));
+                assert_eq!(voice.as_deref(), Some("af_heart"));
+                assert_eq!(base_url.as_deref(), Some("https://example.test/v1"));
+                assert_eq!(instructions.as_deref(), Some("cheerful"));
+            }
+            other => panic!("expected Synthesize, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "anyvoice",
+            "voices",
+            "-p",
+            "openrouter",
+            "--model",
+            "elevenlabs/eleven-flash-v2.5",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Voices {
+                provider, model, ..
+            } => {
+                assert_eq!(provider, ProviderKind::Openrouter);
+                assert_eq!(model.as_deref(), Some("elevenlabs/eleven-flash-v2.5"));
+            }
+            other => panic!("expected Voices, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["anyvoice", "models", "-p", "openrouter"]).unwrap();
+        match cli.command {
+            Command::Models { provider, .. } => {
+                assert_eq!(provider, ProviderKind::Openrouter);
+            }
+            other => panic!("expected Models, got {other:?}"),
+        }
+    }
 }

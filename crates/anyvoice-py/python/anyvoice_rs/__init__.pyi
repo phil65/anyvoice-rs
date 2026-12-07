@@ -55,6 +55,14 @@ class VoiceClient:
         voice: str | None = None,
     ) -> VoiceClient: ...
     @staticmethod
+    def openrouter(
+        *,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        model: str | None = None,
+        voice: str | None = None,
+    ) -> VoiceClient: ...
+    @staticmethod
     def elevenlabs(
         *,
         api_key: str | None = None,

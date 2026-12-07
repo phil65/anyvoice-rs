@@ -126,7 +126,12 @@ pub struct AudioChunk {
     pub samples: Vec<i16>,
     /// Explicit format of `samples`.
     pub format: AudioFormat,
-    /// Any word/sentence boundary timings emitted alongside this chunk.
+    /// Word/sentence boundary timings emitted alongside this chunk.
+    ///
+    /// Offsets count from the start of the whole stream the chunk belongs to (one
+    /// `synthesize_stream` call), not from the start of this chunk: providers often report a
+    /// word only after the audio it belongs to has been sent. Sinks keep them as they are;
+    /// [`crate::SpeechStream`] shifts each sentence's timings by where the sentence starts.
     pub timings: Vec<WordTiming>,
 }
 
@@ -243,6 +248,18 @@ impl Audio {
     /// Decodes a standard 16-bit PCM RIFF WAVE byte slice.
     pub fn from_wav_bytes(bytes: &[u8]) -> Result<Self> {
         decode_audio_bytes(bytes, Some("wav"))
+    }
+
+    /// Appends a streamed chunk: its samples go at the end (converted to this format), its
+    /// timings are kept as they are (see [`AudioChunk::timings`]).
+    pub fn append_chunk(&mut self, chunk: AudioChunk) {
+        if chunk.format == self.format {
+            self.samples.extend_from_slice(&chunk.samples);
+        } else {
+            let converted = Audio::new(chunk.samples, chunk.format).convert_format(self.format);
+            self.samples.extend_from_slice(&converted.samples);
+        }
+        self.timings.extend(chunk.timings);
     }
 
     /// Appends another `Audio` clip to this one (resampling if formats differ) and shifts timings.

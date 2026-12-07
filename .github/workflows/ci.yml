@@ -34,6 +34,7 @@ jobs:
         features:
           - "--no-default-features"
           - "--no-default-features --features openai"
+          - "--no-default-features --features openrouter"
           - "--no-default-features --features edge"
           - "--no-default-features --features elevenlabs"
           - "--no-default-features --features gemini"

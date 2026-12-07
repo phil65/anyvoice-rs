@@ -49,10 +49,15 @@ impl MemorySink {
 #[async_trait]
 impl AudioSink for MemorySink {
     async fn write(&mut self, chunk: AudioChunk) -> Result<()> {
-        let next = Audio::with_timings(chunk.samples, chunk.format, chunk.timings);
         match &mut self.audio {
-            Some(acc) => acc.append(&next),
-            None => self.audio = Some(next),
+            Some(acc) => acc.append_chunk(chunk),
+            None => {
+                self.audio = Some(Audio::with_timings(
+                    chunk.samples,
+                    chunk.format,
+                    chunk.timings,
+                ));
+            }
         }
         Ok(())
     }
@@ -85,11 +90,16 @@ impl SharedMemorySink {
 #[async_trait]
 impl AudioSink for SharedMemorySink {
     async fn write(&mut self, chunk: AudioChunk) -> Result<()> {
-        let next = Audio::with_timings(chunk.samples, chunk.format, chunk.timings);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match &mut guard.audio {
-            Some(acc) => acc.append(&next),
-            None => guard.audio = Some(next),
+            Some(acc) => acc.append_chunk(chunk),
+            None => {
+                guard.audio = Some(Audio::with_timings(
+                    chunk.samples,
+                    chunk.format,
+                    chunk.timings,
+                ));
+            }
         }
         Ok(())
     }

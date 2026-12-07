@@ -14,6 +14,8 @@ pub mod elevenlabs;
 pub mod gemini;
 #[cfg(feature = "openai")]
 pub mod openai;
+#[cfg(feature = "openrouter")]
+pub mod openrouter;
 
 #[cfg(feature = "cartesia")]
 pub use cartesia::CartesiaProvider;
@@ -27,3 +29,5 @@ pub use elevenlabs::ElevenLabsProvider;
 pub use gemini::GeminiProvider;
 #[cfg(feature = "openai")]
 pub use openai::OpenAiProvider;
+#[cfg(feature = "openrouter")]
+pub use openrouter::{OpenRouterModel, OpenRouterProvider};

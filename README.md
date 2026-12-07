@@ -6,7 +6,8 @@ Fast, unified async Text-to-Speech in Rust with native bindings for **Node.js / 
 
 - **Multiple providers behind one typed interface:**
   - **Microsoft Edge Neural TTS** (`edge`) — free, zero API key, native WebSocket + `Sec-MS-GEC` clock-skew handling + `WordBoundary` timings + in-process `symphonia` MP3→PCM decoding.
-  - **OpenAI & OpenAI-compatible** (`openai`) — `gpt-4o-mini-tts` (with delivery `instructions`), `tts-1`, `tts-1-hd`, streaming raw PCM, and custom `base_url` for local servers (Kokoro-FastAPI, Speaches, OpenedAI Speech).
+  - **OpenAI & OpenAI-compatible** (`openai`) — `gpt-4o-mini-tts` (with delivery `instructions`), `tts-1`, `tts-1-hd`, streaming raw PCM, and custom `base_url` for local servers (Kokoro-FastAPI, Speaches, OpenedAI Speech; keep using `-p openai --base-url`).
+  - **OpenRouter** (`openrouter`) — 40+ speech models behind one API key, native word timings via SSE where the model supports it (with automatic raw-PCM fallback), and per-model voices/models from the models API.
   - **ElevenLabs** (`elevenlabs`) — streaming 24 kHz PCM, native word timings (`/with-timestamps`), and live voice listing.
   - **Google Gemini TTS** (`gemini`) — `gemini-2.5-flash-preview-tts` / `pro-tts`, natural-language delivery `instructions`, raw 24 kHz PCM, and 30 prebuilt voices (`Kore`, `Puck`, `Fenrir`, ...).
   - **Cartesia Sonic** (`cartesia`) — `sonic-3` / `sonic-2` ultra-low-latency SSE PCM streaming + native word timestamps + live voice listing.
@@ -21,7 +22,7 @@ Fast, unified async Text-to-Speech in Rust with native bindings for **Node.js / 
 | Crate | Purpose |
 | --- | --- |
 | `crates/anyvoice` | Pure Rust core library |
-| `crates/anyvoice-cli` | `anyvoice` CLI (`synthesize`, `voices`, optional `speak`) |
+| `crates/anyvoice-cli` | `anyvoice` CLI (`synthesize`, `voices`, `models`, optional `speak`) |
 | `crates/anyvoice-node` | `@phil65/anyvoice` native Node.js / Bun bindings (`napi-rs`) |
 | `crates/anyvoice-py` | `anyvoice-rs` async Python bindings (`PyO3` + `maturin`) |
 
@@ -41,6 +42,12 @@ cargo run -p anyvoice-cli -- voices --locale en-US
 OPENAI_API_KEY=... cargo run -p anyvoice-cli -- synthesize "Welcome to the demo." \
   -p openai -v coral --instructions "Calm, crisp product demo narrator" \
   --cache-dir .cache/voice -o demo.wav
+
+# OpenRouter (list speech models, model voices, or synthesize with native SSE word timings)
+cargo run -p anyvoice-cli -- models -p openrouter
+cargo run -p anyvoice-cli -- voices -p openrouter --model elevenlabs/eleven-flash-v2.5
+OPENROUTER_API_KEY=... cargo run -p anyvoice-cli -- synthesize "Hello from OpenRouter." \
+  -p openrouter -m hexgrad/kokoro-82m -v af_heart -o openrouter.wav --vtt openrouter.vtt
 ```
 
 ### Rust

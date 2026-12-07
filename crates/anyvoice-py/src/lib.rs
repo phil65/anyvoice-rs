@@ -8,8 +8,8 @@ use anyvoice::SpeakerSink;
 use anyvoice::{
     Audio as CoreAudio, AudioFormat, AudioStream, CachedProvider, CancelHandle, CartesiaProvider,
     DeepgramProvider, EdgeProvider, ElevenLabsProvider, GeminiProvider, OpenAiProvider,
-    SharedMemorySink, SpeechStream as CoreSpeechStream, SpeechStreamOptions, StreamMode,
-    SynthesisRequest, TtsProvider, VoiceInfo as CoreVoiceInfo, WavFileSink,
+    OpenRouterProvider, SharedMemorySink, SpeechStream as CoreSpeechStream, SpeechStreamOptions,
+    StreamMode, SynthesisRequest, TtsProvider, VoiceInfo as CoreVoiceInfo, WavFileSink,
     WordTiming as CoreWordTiming,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -421,6 +421,33 @@ impl PyVoiceClient {
                 OpenAiProvider::new("local")
             }
             None => OpenAiProvider::from_env().map_err(to_py_err)?,
+        };
+        if let Some(u) = base_url {
+            p = p.with_base_url(u);
+        }
+        if let Some(m) = model {
+            p = p.with_model(m);
+        }
+        if let Some(v) = voice {
+            p = p.with_default_voice(v);
+        }
+        Ok(Self {
+            provider: Arc::new(p),
+        })
+    }
+
+    /// Creates an OpenRouter TTS client (`OPENROUTER_API_KEY`).
+    #[staticmethod]
+    #[pyo3(signature = (*, api_key=None, base_url=None, model=None, voice=None))]
+    fn openrouter(
+        api_key: Option<String>,
+        base_url: Option<String>,
+        model: Option<String>,
+        voice: Option<String>,
+    ) -> PyResult<Self> {
+        let mut p = match api_key {
+            Some(k) => OpenRouterProvider::new(k),
+            None => OpenRouterProvider::from_env().map_err(to_py_err)?,
         };
         if let Some(u) = base_url {
             p = p.with_base_url(u);
