@@ -22,3 +22,7 @@ __pycache__/
 crates/anyvoice-py/uv.lock
 *.wav
 *.mp3
+
+# Docs build (zensical)
+/site/
+/.cache/

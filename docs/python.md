@@ -1,0 +1,55 @@
+# Python
+
+```bash
+pip install anyvoice-rs   # or: uv add anyvoice-rs
+```
+
+CPython 3.14 or newer. The module is `anyvoice_rs`.
+
+--8<-- "README.md:python"
+
+## Client
+
+`VoiceClient.edge(voice=None)`, or `openai()`, `openrouter()`, `elevenlabs()`, `gemini()`, `cartesia()`,
+`deepgram()` with `api_key`, `base_url`, `model` (not Deepgram) and `voice`. Without `api_key`, it comes from
+[the environment](providers.md#api-keys-and-defaults). `gemini` also takes `language_code`, `cartesia`
+`language` and `api_version`.
+
+| Method | |
+|---|---|
+| `with_cache(dir)` | a client that keeps every result on disk and asks the provider only once |
+| `await synthesize(text, ...)` | one `Audio`; see [the options](providers.md#options) |
+| `stream(...)` | speak while the text arrives, see below |
+| `await list_voices()` | `id`, `name`, `locale`, `gender`, `provider` |
+
+## Audio
+
+| | |
+|---|---|
+| `duration_ms`, `sample_rate`, `channels` | |
+| `timings` | per word: `text`, `offset_ms`, `duration_ms`, and `estimated` if the provider gave no times |
+| `write_wav(path)`, `wav_bytes()`, `pcm_bytes()` | 16-bit PCM |
+| `to_vtt(words_per_cue=6)` | WebVTT subtitles |
+
+## Speak while the text arrives
+
+For text that comes in pieces, for example from a language model. The stream cuts it into sentences and fetches
+the next ones while the current one plays.
+
+```python
+async with VoiceClient.edge().stream() as speech:
+    async for token in tokens:
+        await speech.feed(token)
+```
+
+| Argument | Default | |
+|---|---|---|
+| `sink` | `"speaker"` | or `"wav"` with `wav_path`, or `"memory"`: then `speech.audio()` is the result |
+| `mode` | `"sync_run"` | the end of the block waits until everything was played. `"sync_sentence"`: each `feed` waits for its sentences. `"async_queue"`: nothing waits; use `await speech.wait_closed()`. |
+| `prefetch` | 2 | sentences to fetch ahead |
+| `min_sentence_chars` | 20 | shorter sentences are joined with the next |
+
+The [options](providers.md#options) of `synthesize` work here, too. `await speech.cancel()` stops at once, and so
+does an exception in the block.
+
+Errors of a provider and missing API keys raise `RuntimeError`.
