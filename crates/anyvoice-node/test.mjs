@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -26,6 +27,30 @@ test("VoiceClient exposes providerId and withCache", () => {
   assert.equal(VoiceClient.gemini({ apiKey: "test", voice: "Kore" }).providerId, "gemini");
   assert.equal(VoiceClient.cartesia({ apiKey: "test", model: "sonic-3" }).providerId, "cartesia");
   assert.equal(VoiceClient.deepgram({ apiKey: "test", voice: "aura-2-orion-en" }).providerId, "deepgram");
+});
+
+test("the API key of the environment is not sent to a custom baseUrl", async () => {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    seen.push(JSON.stringify(req.headers));
+    res.writeHead(400).end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+  process.env.OPENAI_API_KEY = "key-from-env";
+  process.env.ELEVENLABS_API_KEY = "key-from-env";
+  try {
+    await assert.rejects(VoiceClient.openai({ baseUrl }).synthesize("hello"));
+    await assert.rejects(VoiceClient.openai({ baseUrl, apiKey: "my-key" }).synthesize("hello"));
+    assert.ok(!seen[0].includes("key-from-env"), seen[0]);
+    assert.ok(seen[1].includes("Bearer my-key"), seen[1]);
+    assert.throws(() => VoiceClient.elevenlabs({ baseUrl }), /ELEVENLABS_API_KEY/);
+    assert.equal(VoiceClient.elevenlabs().providerId, "elevenlabs");
+  } finally {
+    delete process.env.OPENAI_API_KEY;
+    delete process.env.ELEVENLABS_API_KEY;
+    server.close();
+  }
 });
 
 test("live Edge TTS synthesis + word timings + disk cache", { skip: process.env.ANYVOICE_LIVE !== "1" }, async () => {

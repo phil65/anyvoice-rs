@@ -94,6 +94,23 @@ impl GeminiProvider {
         Ok(Self::new(key))
     }
 
+    /// Creates a provider from optional settings: without `api_key`, the key comes from the
+    /// environment as in [`from_env`](Self::from_env), but only for the provider's own server. It is
+    /// never sent to a custom `base_url`: that fails with [`Error::MissingApiKey`].
+    pub fn configure(api_key: Option<String>, base_url: Option<String>) -> Result<Self> {
+        let provider = match api_key {
+            Some(key) => Self::new(key),
+            None => {
+                super::check_env_key("GEMINI_API_KEY", DEFAULT_BASE_URL, base_url.as_deref())?;
+                Self::from_env()?
+            }
+        };
+        Ok(match base_url {
+            Some(url) => provider.with_base_url(url),
+            None => provider,
+        })
+    }
+
     /// Sets the Gemini TTS model (`gemini-2.5-flash-preview-tts`, `gemini-2.5-pro-preview-tts`, ...).
     #[must_use]
     pub fn with_model(mut self, model: impl Into<String>) -> Self {

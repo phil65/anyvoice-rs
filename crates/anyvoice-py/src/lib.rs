@@ -415,16 +415,7 @@ impl PyVoiceClient {
         model: Option<String>,
         voice: Option<String>,
     ) -> PyResult<Self> {
-        let mut p = match api_key {
-            Some(k) => OpenAiProvider::new(k),
-            None if base_url.is_some() && std::env::var("OPENAI_API_KEY").is_err() => {
-                OpenAiProvider::new("local")
-            }
-            None => OpenAiProvider::from_env().map_err(to_py_err)?,
-        };
-        if let Some(u) = base_url {
-            p = p.with_base_url(u);
-        }
+        let mut p = OpenAiProvider::configure(api_key, base_url).map_err(to_py_err)?;
         if let Some(m) = model {
             p = p.with_model(m);
         }
@@ -445,13 +436,7 @@ impl PyVoiceClient {
         model: Option<String>,
         voice: Option<String>,
     ) -> PyResult<Self> {
-        let mut p = match api_key {
-            Some(k) => OpenRouterProvider::new(k),
-            None => OpenRouterProvider::from_env().map_err(to_py_err)?,
-        };
-        if let Some(u) = base_url {
-            p = p.with_base_url(u);
-        }
+        let mut p = OpenRouterProvider::configure(api_key, base_url).map_err(to_py_err)?;
         if let Some(m) = model {
             p = p.with_model(m);
         }
@@ -472,13 +457,7 @@ impl PyVoiceClient {
         model: Option<String>,
         voice: Option<String>,
     ) -> PyResult<Self> {
-        let mut p = match api_key {
-            Some(k) => ElevenLabsProvider::new(k),
-            None => ElevenLabsProvider::from_env().map_err(to_py_err)?,
-        };
-        if let Some(u) = base_url {
-            p = p.with_base_url(u);
-        }
+        let mut p = ElevenLabsProvider::configure(api_key, base_url).map_err(to_py_err)?;
         if let Some(m) = model {
             p = p.with_model(m);
         }
@@ -500,13 +479,7 @@ impl PyVoiceClient {
         voice: Option<String>,
         language_code: Option<String>,
     ) -> PyResult<Self> {
-        let mut p = match api_key {
-            Some(k) => GeminiProvider::new(k),
-            None => GeminiProvider::from_env().map_err(to_py_err)?,
-        };
-        if let Some(u) = base_url {
-            p = p.with_base_url(u);
-        }
+        let mut p = GeminiProvider::configure(api_key, base_url).map_err(to_py_err)?;
         if let Some(m) = model {
             p = p.with_model(m);
         }
@@ -532,13 +505,7 @@ impl PyVoiceClient {
         language: Option<String>,
         api_version: Option<String>,
     ) -> PyResult<Self> {
-        let mut p = match api_key {
-            Some(k) => CartesiaProvider::new(k),
-            None => CartesiaProvider::from_env().map_err(to_py_err)?,
-        };
-        if let Some(u) = base_url {
-            p = p.with_base_url(u);
-        }
+        let mut p = CartesiaProvider::configure(api_key, base_url).map_err(to_py_err)?;
         if let Some(m) = model {
             p = p.with_model(m);
         }
@@ -564,13 +531,7 @@ impl PyVoiceClient {
         base_url: Option<String>,
         voice: Option<String>,
     ) -> PyResult<Self> {
-        let mut p = match api_key {
-            Some(k) => DeepgramProvider::new(k),
-            None => DeepgramProvider::from_env().map_err(to_py_err)?,
-        };
-        if let Some(u) = base_url {
-            p = p.with_base_url(u);
-        }
+        let mut p = DeepgramProvider::configure(api_key, base_url).map_err(to_py_err)?;
         if let Some(v) = voice {
             p = p.with_default_voice(v);
         }

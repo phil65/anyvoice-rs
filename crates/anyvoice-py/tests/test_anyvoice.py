@@ -1,6 +1,9 @@
 import os
 import time
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 
 import pytest
 
@@ -32,6 +35,50 @@ def test_client_construction(tmp_path: Path) -> None:
     assert cartesia.provider_id == "cartesia"
     deepgram = VoiceClient.deepgram(api_key="test", voice="aura-2-orion-en")
     assert deepgram.provider_id == "deepgram"
+
+
+@pytest.fixture
+def server() -> Iterator[tuple[str, list[str]]]:
+    """A server that refuses every request; its URL, and the requests' headers as text."""
+    seen: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            seen.append(str(self.headers))
+            self.send_error(400)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as httpd:
+        Thread(target=httpd.serve_forever, daemon=True).start()
+        yield f"http://127.0.0.1:{httpd.server_port}/v1", seen
+        httpd.shutdown()
+
+
+async def test_openai_key_of_the_environment_stays_away_from_custom_servers(
+    server: tuple[str, list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url, seen = server
+    monkeypatch.setenv("OPENAI_API_KEY", "key-from-env")
+    with pytest.raises(RuntimeError):
+        await VoiceClient.openai(base_url=url).synthesize("hello")
+    with pytest.raises(RuntimeError):
+        await VoiceClient.openai(base_url=url, api_key="my-key").synthesize("hello")
+    without_key, with_key = seen
+    assert "key-from-env" not in without_key
+    assert "Bearer my-key" in with_key
+
+
+@pytest.mark.parametrize("name", ["openrouter", "elevenlabs", "gemini", "cartesia", "deepgram"])
+def test_custom_servers_need_an_explicit_key(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    variable = f"{name.upper()}_API_KEY"
+    monkeypatch.setenv(variable, "key-from-env")
+    create = getattr(VoiceClient, name)
+    with pytest.raises(RuntimeError, match=variable):
+        create(base_url="http://localhost:1/v1")
+    assert create().provider_id == name
+    assert create(base_url="http://localhost:1/v1", api_key="my-key").provider_id == name
 
 
 def test_stream_validation() -> None:

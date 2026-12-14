@@ -166,16 +166,7 @@ impl VoiceClient {
             model: None,
             voice: None,
         });
-        let mut p = match opts.api_key {
-            Some(k) => OpenAiProvider::new(k),
-            None if opts.base_url.is_some() && std::env::var("OPENAI_API_KEY").is_err() => {
-                OpenAiProvider::new("local")
-            }
-            None => OpenAiProvider::from_env().map_err(to_napi_err)?,
-        };
-        if let Some(u) = opts.base_url {
-            p = p.with_base_url(u);
-        }
+        let mut p = OpenAiProvider::configure(opts.api_key, opts.base_url).map_err(to_napi_err)?;
         if let Some(m) = opts.model {
             p = p.with_model(m);
         }
@@ -196,13 +187,8 @@ impl VoiceClient {
             model: None,
             voice: None,
         });
-        let mut p = match opts.api_key {
-            Some(k) => OpenRouterProvider::new(k),
-            None => OpenRouterProvider::from_env().map_err(to_napi_err)?,
-        };
-        if let Some(u) = opts.base_url {
-            p = p.with_base_url(u);
-        }
+        let mut p =
+            OpenRouterProvider::configure(opts.api_key, opts.base_url).map_err(to_napi_err)?;
         if let Some(m) = opts.model {
             p = p.with_model(m);
         }
@@ -223,13 +209,8 @@ impl VoiceClient {
             model: None,
             voice: None,
         });
-        let mut p = match opts.api_key {
-            Some(k) => ElevenLabsProvider::new(k),
-            None => ElevenLabsProvider::from_env().map_err(to_napi_err)?,
-        };
-        if let Some(u) = opts.base_url {
-            p = p.with_base_url(u);
-        }
+        let mut p =
+            ElevenLabsProvider::configure(opts.api_key, opts.base_url).map_err(to_napi_err)?;
         if let Some(m) = opts.model {
             p = p.with_model(m);
         }
@@ -251,13 +232,7 @@ impl VoiceClient {
             voice: None,
             language_code: None,
         });
-        let mut p = match opts.api_key {
-            Some(k) => GeminiProvider::new(k),
-            None => GeminiProvider::from_env().map_err(to_napi_err)?,
-        };
-        if let Some(u) = opts.base_url {
-            p = p.with_base_url(u);
-        }
+        let mut p = GeminiProvider::configure(opts.api_key, opts.base_url).map_err(to_napi_err)?;
         if let Some(m) = opts.model {
             p = p.with_model(m);
         }
@@ -283,13 +258,8 @@ impl VoiceClient {
             language: None,
             api_version: None,
         });
-        let mut p = match opts.api_key {
-            Some(k) => CartesiaProvider::new(k),
-            None => CartesiaProvider::from_env().map_err(to_napi_err)?,
-        };
-        if let Some(u) = opts.base_url {
-            p = p.with_base_url(u);
-        }
+        let mut p =
+            CartesiaProvider::configure(opts.api_key, opts.base_url).map_err(to_napi_err)?;
         if let Some(m) = opts.model {
             p = p.with_model(m);
         }
@@ -315,13 +285,8 @@ impl VoiceClient {
             base_url: None,
             voice: None,
         });
-        let mut p = match opts.api_key {
-            Some(k) => DeepgramProvider::new(k),
-            None => DeepgramProvider::from_env().map_err(to_napi_err)?,
-        };
-        if let Some(u) = opts.base_url {
-            p = p.with_base_url(u);
-        }
+        let mut p =
+            DeepgramProvider::configure(opts.api_key, opts.base_url).map_err(to_napi_err)?;
         if let Some(v) = opts.voice {
             p = p.with_default_voice(v);
         }

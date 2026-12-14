@@ -15,7 +15,7 @@
 OpenAI, Gemini and Deepgram have a fixed list of voices in anyvoice; the others are asked for theirs.
 
 For a local server with the API of OpenAI, such as Kokoro-FastAPI or Speaches, use `openai` with a base URL. In
-Python, Node.js and on the command line it then needs no API key:
+Python, Node.js and on the command line it then needs no API key (Rust: `OpenAiProvider::configure`):
 
 ```python
 tts = VoiceClient.openai(
@@ -23,7 +23,9 @@ tts = VoiceClient.openai(
 )
 ```
 
-`OPENAI_API_KEY` is sent to that server if it is set. Pass another `api_key` to avoid this.
+The keys in the environment are only sent to the provider's own server. If the server behind a custom base URL
+needs a key, pass it: `api_key` in Python, `apiKey` in Node.js, `--api-key` on the command line. Without one, the
+providers other than `openai` fail.
 
 ## Options
 

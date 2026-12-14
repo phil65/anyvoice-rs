@@ -83,6 +83,21 @@ impl OpenAiProvider {
         Ok(Self::new(key))
     }
 
+    /// Creates a provider from optional settings: without `api_key`, the key comes from
+    /// `OPENAI_API_KEY`, but only for OpenAI's own server. It is never sent to a custom `base_url`:
+    /// such a server gets the placeholder `"local"`, as local ones need no key.
+    pub fn configure(api_key: Option<String>, base_url: Option<String>) -> Result<Self> {
+        let provider = match api_key {
+            Some(key) => Self::new(key),
+            None if super::is_own_api(DEFAULT_BASE_URL, base_url.as_deref()) => Self::from_env()?,
+            None => Self::new("local"),
+        };
+        Ok(match base_url {
+            Some(url) => provider.with_base_url(url),
+            None => provider,
+        })
+    }
+
     /// Overrides the API base URL (e.g. `http://localhost:8880/v1` for Kokoro-FastAPI).
     #[must_use]
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {

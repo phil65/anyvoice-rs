@@ -48,6 +48,10 @@ enum Command {
         /// Model name (OpenAI / OpenRouter / ElevenLabs / Gemini / Cartesia).
         #[arg(short, long)]
         model: Option<String>,
+        /// API key, instead of the provider's environment variable. The one in the environment is
+        /// not sent to a custom --base-url.
+        #[arg(long)]
+        api_key: Option<String>,
         /// Custom API base URL (e.g. local Kokoro-FastAPI or Speaches).
         #[arg(long)]
         base_url: Option<String>,
@@ -80,6 +84,10 @@ enum Command {
         /// Model name (used by providers with per-model voices, e.g. OpenRouter).
         #[arg(short, long)]
         model: Option<String>,
+        /// API key, instead of the provider's environment variable. The one in the environment is
+        /// not sent to a custom --base-url.
+        #[arg(long)]
+        api_key: Option<String>,
         /// Custom API base URL.
         #[arg(long)]
         base_url: Option<String>,
@@ -118,6 +126,10 @@ enum Command {
         voice: Option<String>,
         #[arg(short, long)]
         model: Option<String>,
+        /// API key, instead of the provider's environment variable. The one in the environment is
+        /// not sent to a custom --base-url.
+        #[arg(long)]
+        api_key: Option<String>,
         #[arg(long)]
         base_url: Option<String>,
         #[arg(long)]
@@ -131,7 +143,8 @@ fn build_provider(
     kind: ProviderKind,
     voice: Option<&str>,
     model: Option<&str>,
-    base_url: Option<&str>,
+    api_key: Option<String>,
+    base_url: Option<String>,
 ) -> anyvoice::Result<Arc<dyn TtsProvider>> {
     match kind {
         ProviderKind::Edge => {
@@ -142,14 +155,7 @@ fn build_provider(
             Ok(Arc::new(p))
         }
         ProviderKind::Openai => {
-            let mut p = if base_url.is_some() && std::env::var("OPENAI_API_KEY").is_err() {
-                OpenAiProvider::new("local")
-            } else {
-                OpenAiProvider::from_env()?
-            };
-            if let Some(u) = base_url {
-                p = p.with_base_url(u);
-            }
+            let mut p = OpenAiProvider::configure(api_key, base_url)?;
             if let Some(m) = model {
                 p = p.with_model(m);
             }
@@ -159,10 +165,7 @@ fn build_provider(
             Ok(Arc::new(p))
         }
         ProviderKind::Openrouter => {
-            let mut p = OpenRouterProvider::from_env()?;
-            if let Some(u) = base_url {
-                p = p.with_base_url(u);
-            }
+            let mut p = OpenRouterProvider::configure(api_key, base_url)?;
             if let Some(m) = model {
                 p = p.with_model(m);
             }
@@ -172,10 +175,7 @@ fn build_provider(
             Ok(Arc::new(p))
         }
         ProviderKind::Elevenlabs => {
-            let mut p = ElevenLabsProvider::from_env()?;
-            if let Some(u) = base_url {
-                p = p.with_base_url(u);
-            }
+            let mut p = ElevenLabsProvider::configure(api_key, base_url)?;
             if let Some(m) = model {
                 p = p.with_model(m);
             }
@@ -185,10 +185,7 @@ fn build_provider(
             Ok(Arc::new(p))
         }
         ProviderKind::Gemini => {
-            let mut p = GeminiProvider::from_env()?;
-            if let Some(u) = base_url {
-                p = p.with_base_url(u);
-            }
+            let mut p = GeminiProvider::configure(api_key, base_url)?;
             if let Some(m) = model {
                 p = p.with_model(m);
             }
@@ -198,10 +195,7 @@ fn build_provider(
             Ok(Arc::new(p))
         }
         ProviderKind::Cartesia => {
-            let mut p = CartesiaProvider::from_env()?;
-            if let Some(u) = base_url {
-                p = p.with_base_url(u);
-            }
+            let mut p = CartesiaProvider::configure(api_key, base_url)?;
             if let Some(m) = model {
                 p = p.with_model(m);
             }
@@ -211,10 +205,7 @@ fn build_provider(
             Ok(Arc::new(p))
         }
         ProviderKind::Deepgram => {
-            let mut p = DeepgramProvider::from_env()?;
-            if let Some(u) = base_url {
-                p = p.with_base_url(u);
-            }
+            let mut p = DeepgramProvider::configure(api_key, base_url)?;
             if let Some(v) = voice {
                 p = p.with_default_voice(v);
             }
@@ -280,6 +271,7 @@ async fn run() -> anyvoice::Result<()> {
             provider,
             voice,
             model,
+            api_key,
             base_url,
             speed,
             pitch,
@@ -294,7 +286,8 @@ async fn run() -> anyvoice::Result<()> {
                 provider,
                 voice.as_deref(),
                 model.as_deref(),
-                base_url.as_deref(),
+                api_key,
+                base_url,
             )?;
             let mut req = SynthesisRequest::new(text);
             if let Some(v) = voice {
@@ -349,6 +342,7 @@ async fn run() -> anyvoice::Result<()> {
         Command::Voices {
             provider,
             model,
+            api_key,
             base_url,
             locale,
             search,
@@ -356,8 +350,7 @@ async fn run() -> anyvoice::Result<()> {
         } => {
             let p: Arc<dyn TtsProvider> = if provider == ProviderKind::Openrouter {
                 // OpenRouter's /models endpoint does not require an API key.
-                let mut or =
-                    OpenRouterProvider::from_env().unwrap_or_else(|_| OpenRouterProvider::new(""));
+                let mut or = OpenRouterProvider::new("");
                 if let Some(u) = base_url.as_deref() {
                     or = or.with_base_url(u);
                 }
@@ -366,7 +359,7 @@ async fn run() -> anyvoice::Result<()> {
                 }
                 Arc::new(or)
             } else {
-                build_provider(provider, None, model.as_deref(), base_url.as_deref())?
+                build_provider(provider, None, model.as_deref(), api_key, base_url)?
             };
             let mut voices = p.list_voices().await?;
             if let Some(loc) = locale {
@@ -410,8 +403,8 @@ async fn run() -> anyvoice::Result<()> {
                     provider
                 )));
             }
-            let mut or =
-                OpenRouterProvider::from_env().unwrap_or_else(|_| OpenRouterProvider::new(""));
+            // Needs no API key either.
+            let mut or = OpenRouterProvider::new("");
             if let Some(u) = base_url.as_deref() {
                 or = or.with_base_url(u);
             }
@@ -437,6 +430,7 @@ async fn run() -> anyvoice::Result<()> {
             provider,
             voice,
             model,
+            api_key,
             base_url,
             speed,
             instructions,
@@ -446,7 +440,8 @@ async fn run() -> anyvoice::Result<()> {
                 provider,
                 voice.as_deref(),
                 model.as_deref(),
-                base_url.as_deref(),
+                api_key,
+                base_url,
             )?;
             let mut template = SynthesisRequest::new("");
             if let Some(v) = voice {

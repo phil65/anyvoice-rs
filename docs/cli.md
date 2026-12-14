@@ -26,13 +26,14 @@ More examples, run from a checkout of the repository (`cargo run -p anyvoice-cli
 | `-v`, `--voice` | id or name |
 | `-m`, `--model` | not for Edge and Deepgram |
 | `--base-url` | another server with the same API; not for Edge |
+| `--api-key` | instead of [the environment variable](providers.md#api-keys-and-defaults), which is not sent to a `--base-url` |
 | `--speed`, `--pitch`, `--instructions` | see [the options](providers.md#options) |
 | `--cache-dir DIR` | keep the result and use it again |
 | `--timings FILE` | write the times of the words as JSON |
 | `--vtt FILE` | write WebVTT subtitles |
 | `--json` | print length, sample rate etc. as JSON |
 
-`anyvoice voices` has `--provider`, `--model`, `--base-url`, `--locale` (a prefix such as `en-`), `--search` and
+`anyvoice voices` has `--provider`, `--model`, `--base-url`, `--api-key`, `--locale` (a prefix such as `en-`), `--search` and
 `--json`. `anyvoice models` lists the speech models of OpenRouter, also with `--search` and `--json`; both
 work without an API key there.
 
