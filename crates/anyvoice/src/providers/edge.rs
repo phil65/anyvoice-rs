@@ -275,7 +275,7 @@ fn user_agent() -> String {
 
 fn generate_muid() -> String {
     let mut bytes = [0u8; 16];
-    rand::rng().fill(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     hex::encode_upper(bytes)
 }
 

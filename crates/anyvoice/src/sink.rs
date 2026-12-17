@@ -198,7 +198,7 @@ impl SpeakerSink {
         let supported = device
             .default_output_config()
             .map_err(|e| Error::Playback(format!("failed to query default output config: {e}")))?;
-        let sample_rate = supported.sample_rate().0;
+        let sample_rate = supported.sample_rate();
         let channels = supported.channels();
         let device_format = AudioFormat::new(sample_rate, channels);
 
@@ -218,7 +218,7 @@ impl SpeakerSink {
                 let c_cb = Arc::clone(&cancelled_bg);
 
                 let stream_res = device.build_output_stream(
-                    &config,
+                    config,
                     move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
                         if c_cb.load(Ordering::Relaxed) {
                             data.fill(0.0);

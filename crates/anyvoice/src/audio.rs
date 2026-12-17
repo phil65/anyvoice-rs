@@ -5,13 +5,12 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::DecoderOptions;
+use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::FormatOptions;
+use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::{FormatOptions, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
 
 use crate::error::{Error, Result};
 
@@ -392,39 +391,44 @@ pub fn decode_audio_bytes(bytes: &[u8], ext_hint: Option<&str>) -> Result<Audio>
         return Ok(Audio::new(Vec::new(), AudioFormat::PCM_24KHZ_MONO));
     }
 
-    let owned = bytes.to_vec();
-    let mss = MediaSourceStream::new(Box::new(Cursor::new(owned)), Default::default());
+    let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = ext_hint {
         hint.with_extension(ext);
     }
 
-    let probed = symphonia::default::get_probe()
-        .format(
+    let mut format_reader = symphonia::default::get_probe()
+        .probe(
             &hint,
             mss,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
+            FormatOptions::default(),
+            MetadataOptions::default(),
         )
         .map_err(|e| Error::Codec(format!("failed to probe audio stream: {e}")))?;
 
-    let mut format_reader = probed.format;
     let track = format_reader
-        .default_track()
+        .default_track(TrackType::Audio)
         .ok_or_else(|| Error::Codec("no audio track found".to_string()))?;
     let track_id = track.id;
-    let codec_params = track.codec_params.clone();
+    let codec_params = track
+        .codec_params
+        .as_ref()
+        .and_then(|p| p.audio())
+        .ok_or_else(|| Error::Codec("audio track has no codec parameters".to_string()))?
+        .clone();
 
     let mut decoder = symphonia::default::get_codecs()
-        .make(&codec_params, &DecoderOptions::default())
+        .make_audio_decoder(&codec_params, &AudioDecoderOptions::default())
         .map_err(|e| Error::Codec(format!("failed to create audio decoder: {e}")))?;
 
     let mut samples = Vec::new();
+    let mut packet_samples: Vec<i16> = Vec::new();
     let mut out_format: Option<AudioFormat> = None;
 
     loop {
         let packet = match format_reader.next_packet() {
-            Ok(p) => p,
+            Ok(Some(p)) => p,
+            Ok(None) => break,
             Err(SymphoniaError::IoError(err))
                 if err.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
@@ -437,22 +441,21 @@ pub fn decode_audio_bytes(bytes: &[u8], ext_hint: Option<&str>) -> Result<Audio>
             Err(e) => return Err(Error::Codec(format!("packet read error: {e}"))),
         };
 
-        if packet.track_id() != track_id {
+        if packet.track_id != track_id {
             continue;
         }
 
         match decoder.decode(&packet) {
             Ok(decoded) => {
-                let spec = *decoded.spec();
+                let spec = decoded.spec();
                 if out_format.is_none() {
                     out_format = Some(AudioFormat::new(
-                        spec.rate,
-                        spec.channels.count().max(1) as u16,
+                        spec.rate(),
+                        spec.channels().count().max(1) as u16,
                     ));
                 }
-                let mut sample_buf = SampleBuffer::<i16>::new(decoded.capacity() as u64, spec);
-                sample_buf.copy_interleaved_ref(decoded);
-                samples.extend_from_slice(sample_buf.samples());
+                decoded.copy_to_vec_interleaved(&mut packet_samples);
+                samples.extend_from_slice(&packet_samples);
             }
             Err(SymphoniaError::DecodeError(_)) => continue,
             Err(e) => return Err(Error::Codec(format!("decode error: {e}"))),

@@ -21,7 +21,7 @@ base64 = "0.23"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
-cpal = "0.15"
+cpal = "0.18"
 futures = "0.3"
 hex = "0.4"
 http = "1"
@@ -30,16 +30,16 @@ napi-build = "2"
 napi-derive = "3"
 pyo3 = { version = "0.30", features = ["abi3-py314"] }
 pyo3-async-runtimes = { version = "0.30", features = ["tokio-runtime"] }
-rand = "0.9"
+rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
 secrecy = { version = "0.10", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
-symphonia = { version = "0.5", default-features = false, features = ["mp3", "wav", "pcm"] }
+sha2 = "0.11"
+symphonia = { version = "0.6", default-features = false, features = ["mp3", "wav", "pcm", "all-meta"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "fs", "macros", "sync", "time", "io-std", "io-util"] }
-tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
