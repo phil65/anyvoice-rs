@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 import { VoiceClient, splitSentences } from "./index.js";
+
+const execFileAsync = promisify(execFile);
 
 test("splitSentences preserves decimals, versions, URLs, and abbreviations", () => {
   const out = splitSentences(
@@ -37,18 +41,32 @@ test("the API key of the environment is not sent to a custom baseUrl", async () 
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
-  process.env.OPENAI_API_KEY = "key-from-env";
-  process.env.ELEVENLABS_API_KEY = "key-from-env";
+  // Pass env vars to a child process so both Node and Bun populate POSIX environ for Rust's std::env::var.
+  const script = `
+    const assert = require("node:assert/strict");
+    const { VoiceClient } = require("./index.js");
+    const baseUrl = process.env.TEST_BASE_URL;
+    (async () => {
+      await assert.rejects(VoiceClient.openai({ baseUrl }).synthesize("hello"));
+      await assert.rejects(VoiceClient.openai({ baseUrl, apiKey: "my-key" }).synthesize("hello"));
+      assert.throws(() => VoiceClient.elevenlabs({ baseUrl }), /ELEVENLABS_API_KEY/);
+      assert.equal(VoiceClient.elevenlabs().providerId, "elevenlabs");
+    })().catch((err) => { console.error(err); process.exit(1); });
+  `;
   try {
-    await assert.rejects(VoiceClient.openai({ baseUrl }).synthesize("hello"));
-    await assert.rejects(VoiceClient.openai({ baseUrl, apiKey: "my-key" }).synthesize("hello"));
+    await execFileAsync(process.execPath, ["-e", script], {
+      cwd: import.meta.dirname,
+      env: {
+        ...process.env,
+        TEST_BASE_URL: baseUrl,
+        OPENAI_API_KEY: "key-from-env",
+        ELEVENLABS_API_KEY: "key-from-env",
+      },
+    });
+    assert.equal(seen.length, 2);
     assert.ok(!seen[0].includes("key-from-env"), seen[0]);
     assert.ok(seen[1].includes("Bearer my-key"), seen[1]);
-    assert.throws(() => VoiceClient.elevenlabs({ baseUrl }), /ELEVENLABS_API_KEY/);
-    assert.equal(VoiceClient.elevenlabs().providerId, "elevenlabs");
   } finally {
-    delete process.env.OPENAI_API_KEY;
-    delete process.env.ELEVENLABS_API_KEY;
     server.close();
   }
 });
