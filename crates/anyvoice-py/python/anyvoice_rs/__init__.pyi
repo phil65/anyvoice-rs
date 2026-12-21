@@ -1,8 +1,11 @@
+from collections.abc import Awaitable, Callable
 from types import TracebackType
 from typing import Literal, Self
 
 StreamMode = Literal["sync_sentence", "sync_run", "async_queue"]
 SinkKind = Literal["speaker", "wav", "memory"]
+ChunkCallback = Callable[[Audio], Awaitable[object] | None]
+"""A sink of its own: called with every chunk; an awaitable result is awaited before the next."""
 
 class WordTiming:
     text: str
@@ -100,7 +103,7 @@ class VoiceClient:
     def stream(
         self,
         *,
-        sink: SinkKind = "speaker",
+        sink: SinkKind | ChunkCallback = "speaker",
         wav_path: str | None = None,
         mode: StreamMode = "sync_run",
         min_sentence_chars: int = 20,

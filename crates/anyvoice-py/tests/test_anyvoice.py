@@ -1,5 +1,10 @@
+import asyncio
+import contextvars
+import gc
 import os
+import threading
 import time
+import weakref
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -7,7 +12,7 @@ from threading import Thread
 
 import pytest
 
-from anyvoice_rs import SpeechStream, VoiceClient, split_sentences
+from anyvoice_rs import Audio, SpeechStream, VoiceClient, split_sentences
 
 
 def test_split_sentences() -> None:
@@ -81,6 +86,150 @@ def test_custom_servers_need_an_explicit_key(name: str, monkeypatch: pytest.Monk
     assert create(base_url="http://localhost:1/v1", api_key="my-key").provider_id == name
 
 
+@pytest.fixture
+def pcm_server() -> Iterator[str]:
+    """An OpenAI-compatible server answering every request with 0.1 s of 24 kHz mono PCM."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            body = b"\x00\x01" * 2400
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/pcm")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as httpd:
+        Thread(target=httpd.serve_forever, daemon=True).start()
+        yield f"http://127.0.0.1:{httpd.server_port}/v1"
+        httpd.shutdown()
+
+
+TWO_SENTENCES = ("The first sentence of this test. ", "And here comes the second one!")
+
+
+@pytest.mark.parametrize("mode", ["sync_run", "sync_sentence", "async_queue"])
+async def test_callback_sink_gets_every_chunk(pcm_server: str, mode: str) -> None:
+    chunks: list[Audio] = []
+    tts = VoiceClient.openai(base_url=pcm_server, api_key="test")
+    async with tts.stream(sink=chunks.append, mode=mode) as stream:  # type: ignore[arg-type]
+        for text in TWO_SENTENCES:
+            await stream.feed(text)
+    await stream.wait_closed()
+    assert sum(c.duration_ms for c in chunks) == 200
+    assert {(c.sample_rate, c.channels) for c in chunks} == {(24000, 1)}
+    assert b"".join(c.pcm_bytes() for c in chunks) == b"\x00\x01" * 4800
+    assert stream.audio() is None
+
+
+async def test_async_callback_is_awaited_before_the_next_chunk(pcm_server: str) -> None:
+    events: list[str] = []
+
+    async def on_chunk(audio: Audio) -> None:
+        events.append("start")
+        await asyncio.sleep(0.01)
+        events.append("end")
+
+    tts = VoiceClient.openai(base_url=pcm_server, api_key="test")
+    async with tts.stream(sink=on_chunk) as stream:
+        for text in TWO_SENTENCES:
+            await stream.feed(text)
+    assert len(events) >= 4
+    assert events == ["start", "end"] * (len(events) // 2)
+
+
+class SinkFailed(Exception):
+    pass
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_callback_exception_is_raised_unchanged(pcm_server: str, is_async: bool) -> None:
+    def fail(audio: Audio) -> None:
+        raise SinkFailed("no room for audio")
+
+    async def fail_async(audio: Audio) -> None:
+        fail(audio)
+
+    tts = VoiceClient.openai(base_url=pcm_server, api_key="test")
+    with pytest.raises(SinkFailed, match="no room for audio"):
+        async with tts.stream(sink=fail_async if is_async else fail) as stream:
+            for text in TWO_SENTENCES:
+                await stream.feed(text)
+
+
+async def test_callback_runs_on_the_loop_in_the_callers_context(pcm_server: str) -> None:
+    var: contextvars.ContextVar[str] = contextvars.ContextVar("var")
+    var.set("caller")
+    queue: asyncio.Queue[Audio] = asyncio.Queue()
+    seen: list[tuple[int, str]] = []
+
+    def on_chunk(audio: Audio) -> None:
+        seen.append((threading.get_ident(), var.get("missing")))
+        queue.put_nowait(audio)  # loop-bound: only safe on the loop's thread
+
+    tts = VoiceClient.openai(base_url=pcm_server, api_key="test")
+    async with tts.stream(sink=on_chunk) as stream:
+        await stream.feed(TWO_SENTENCES[0])
+    assert seen
+    assert set(seen) == {(threading.get_ident(), "caller")}
+    assert queue.qsize() == len(seen)
+
+
+async def test_cancel_stops_a_pending_async_callback(pcm_server: str) -> None:
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def on_chunk(audio: Audio) -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()  # never set
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    tts = VoiceClient.openai(base_url=pcm_server, api_key="test")
+    async with tts.stream(sink=on_chunk, mode="async_queue") as stream:
+        await stream.feed(TWO_SENTENCES[0])
+        await asyncio.wait_for(started.wait(), 5)
+        await stream.cancel()
+    await asyncio.wait_for(cancelled.wait(), 5)
+
+
+async def test_callback_referring_back_to_its_stream_is_collected(pcm_server: str) -> None:
+    class Session:
+        def __init__(self) -> None:
+            self.chunks: list[Audio] = []
+            tts = VoiceClient.openai(base_url=pcm_server, api_key="test")
+            self.stream = tts.stream(sink=self.on_chunk)
+
+        def on_chunk(self, audio: Audio) -> None:
+            self.chunks.append(audio)
+
+    session = Session()
+    async with session.stream as stream:
+        await stream.feed(TWO_SENTENCES[0])
+    assert session.chunks
+    ref = weakref.ref(session)
+    del session, stream
+    gc.collect()
+    assert ref() is None
+
+
+async def test_callback_exception_stays_the_same_when_raised_again(pcm_server: str) -> None:
+    def fail(audio: Audio) -> None:
+        raise SinkFailed("no room for audio")
+
+    tts = VoiceClient.openai(base_url=pcm_server, api_key="test")
+    with pytest.raises(SinkFailed):
+        async with tts.stream(sink=fail, mode="sync_sentence") as stream:
+            with pytest.raises(SinkFailed):
+                await stream.feed(TWO_SENTENCES[0])
+
+
 def test_stream_validation() -> None:
     edge = VoiceClient.edge()
     stream = edge.stream(sink="memory", mode="async_queue", volume=1.1, pitch=5.0)
@@ -92,6 +241,9 @@ def test_stream_validation() -> None:
 
     with pytest.raises(ValueError, match="invalid sink"):
         edge.stream(sink="bogus")  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="or a callable"):
+        edge.stream(sink=42)  # type: ignore[arg-type]
 
     with pytest.raises(ValueError, match="wav_path"):
         edge.stream(sink="wav")

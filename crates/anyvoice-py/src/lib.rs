@@ -6,15 +6,17 @@ use std::sync::{Arc, Mutex as StdMutex};
 #[cfg(feature = "playback")]
 use anyvoice::SpeakerSink;
 use anyvoice::{
-    Audio as CoreAudio, AudioFormat, AudioStream, CachedProvider, CancelHandle, CartesiaProvider,
-    DeepgramProvider, EdgeProvider, ElevenLabsProvider, GeminiProvider, OpenAiProvider,
-    OpenRouterProvider, SharedMemorySink, SpeechStream as CoreSpeechStream, SpeechStreamOptions,
-    StreamMode, SynthesisRequest, TtsProvider, VoiceInfo as CoreVoiceInfo, WavFileSink,
-    WordTiming as CoreWordTiming,
+    Audio as CoreAudio, AudioChunk, AudioFormat, AudioSink, AudioStream, CachedProvider,
+    CancelHandle, CartesiaProvider, DeepgramProvider, EdgeProvider, ElevenLabsProvider,
+    GeminiProvider, OpenAiProvider, OpenRouterProvider, SharedMemorySink,
+    SpeechStream as CoreSpeechStream, SpeechStreamOptions, StreamMode, SynthesisRequest,
+    TtsProvider, VoiceInfo as CoreVoiceInfo, WavFileSink, WordTiming as CoreWordTiming,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
+use pyo3::{PyTraverseError, PyVisit};
+use pyo3_async_runtimes::TaskLocals;
 use tokio::sync::Mutex as AsyncMutex;
 
 struct DynProvider(Arc<dyn TtsProvider>);
@@ -53,15 +55,50 @@ fn parse_mode(mode: &str) -> PyResult<StreamMode> {
     }
 }
 
+/// A Python exception raised by a callback sink, kept to be raised again unchanged.
+type CallbackError = Arc<StdMutex<Option<PyErr>>>;
+
 #[derive(Clone)]
 enum SinkSpec {
     Speaker,
     Wav(PathBuf),
     Memory,
+    Callback {
+        callback: Arc<Py<PyAny>>,
+        error: CallbackError,
+    },
 }
 
-fn parse_sink(sink: &str, wav_path: Option<String>) -> PyResult<SinkSpec> {
-    match sink {
+impl SinkSpec {
+    /// Turns a stream error into a Python one: the callback's own exception if it raised one.
+    fn py_err(&self, e: anyvoice::Error) -> PyErr {
+        if let Self::Callback { error, .. } = self
+            && let Some(err) = error.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        {
+            return Python::attach(|py| err.clone_ref(py));
+        }
+        to_py_err(e)
+    }
+
+    /// Forgets the exception of an earlier run (a new stream starts).
+    fn reset_error(&self) {
+        if let Self::Callback { error, .. } = self {
+            error.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+    }
+}
+
+fn parse_sink(sink: &Bound<'_, PyAny>, wav_path: Option<String>) -> PyResult<SinkSpec> {
+    if sink.is_callable() {
+        return Ok(SinkSpec::Callback {
+            callback: Arc::new(sink.clone().unbind()),
+            error: Arc::new(StdMutex::new(None)),
+        });
+    }
+    let sink: String = sink.extract().map_err(|_| {
+        PyValueError::new_err("sink must be 'speaker', 'wav', 'memory' or a callable")
+    })?;
+    match sink.as_str() {
         "speaker" => Ok(SinkSpec::Speaker),
         "wav" => {
             let p = wav_path
@@ -70,8 +107,68 @@ fn parse_sink(sink: &str, wav_path: Option<String>) -> PyResult<SinkSpec> {
         }
         "memory" => Ok(SinkSpec::Memory),
         other => Err(PyValueError::new_err(format!(
-            "invalid sink {other:?}; expected 'speaker', 'wav', or 'memory'"
+            "invalid sink {other:?}; expected 'speaker', 'wav', 'memory' or a callable"
         ))),
+    }
+}
+
+/// Hands every chunk to a Python callable as an `Audio`. Each call runs as a task on the event
+/// loop the stream was started from, in its context (`anyvoice_rs._sink.SinkCall`), so the
+/// callable may use that loop's objects; a returned awaitable is awaited before the next chunk.
+struct PyCallbackSink {
+    callback: Arc<Py<PyAny>>,
+    locals: TaskLocals,
+    error: CallbackError,
+}
+
+/// Cancels the Python task of a sink call whose Rust future is dropped before it finished
+/// (`SpeechStream::cancel` aborts the sink task).
+struct CancelOnDrop {
+    call: Option<(Py<PyAny>, Py<PyAny>)>,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some((call, event_loop)) = self.call.take() {
+            Python::attach(|py| {
+                if let Err(err) = call.bind(py).call_method1("cancel", (event_loop,)) {
+                    err.write_unraisable(py, None);
+                }
+            });
+        }
+    }
+}
+
+impl PyCallbackSink {
+    async fn call(&self, chunk: AudioChunk) -> PyResult<()> {
+        let audio = PyAudio {
+            inner: CoreAudio::with_timings(chunk.samples, chunk.format, chunk.timings),
+        };
+        let (pending, mut guard) = Python::attach(|py| -> PyResult<_> {
+            let call = py
+                .import("anyvoice_rs._sink")?
+                .getattr("SinkCall")?
+                .call1((self.callback.bind(py), audio))?;
+            let guard = CancelOnDrop {
+                call: Some((call.clone().unbind(), self.locals.event_loop(py).unbind())),
+            };
+            let pending = pyo3_async_runtimes::into_future_with_locals(&self.locals, call)?;
+            Ok((pending, guard))
+        })?;
+        let result = pending.await;
+        guard.call = None;
+        result.map(drop)
+    }
+}
+
+#[async_trait::async_trait]
+impl AudioSink for PyCallbackSink {
+    async fn write(&mut self, chunk: AudioChunk) -> anyvoice::Result<()> {
+        self.call(chunk).await.map_err(|err| {
+            let message = format!("sink callback raised: {err}");
+            *self.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+            anyvoice::Error::Playback(message)
+        })
     }
 }
 
@@ -205,6 +302,7 @@ impl PySpeechStream {
         if guard.is_some() {
             return Ok(());
         }
+        sink_spec.reset_error();
         let dyn_provider = Arc::new(DynProvider(provider));
         let stream = match sink_spec {
             SinkSpec::Speaker => {
@@ -233,6 +331,16 @@ impl PySpeechStream {
                 *memory_sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink.clone());
                 CoreSpeechStream::new(dyn_provider, sink, options)
             }
+            SinkSpec::Callback { callback, error } => {
+                // Inside `future_into_py`, so these are the locals of the caller's event loop.
+                let locals = Python::attach(pyo3_async_runtimes::tokio::get_current_locals)?;
+                let sink = PyCallbackSink {
+                    callback,
+                    locals,
+                    error,
+                };
+                CoreSpeechStream::new(dyn_provider, sink, options)
+            }
         };
         *cancel_handle.lock().unwrap_or_else(|e| e.into_inner()) = stream.cancel_handle();
         *guard = Some(stream);
@@ -242,6 +350,18 @@ impl PySpeechStream {
 
 #[pymethods]
 impl PySpeechStream {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let SinkSpec::Callback { callback, .. } = &self.sink_spec {
+            visit.call(&**callback)?;
+        }
+        Ok(())
+    }
+
+    fn __clear__(&mut self) {
+        self.sink_spec.reset_error();
+        self.sink_spec = SinkSpec::Memory;
+    }
+
     #[getter]
     fn mode(&self) -> &str {
         &self.mode_name
@@ -282,6 +402,7 @@ impl PySpeechStream {
         _exc_tb: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let had_exc = exc_type.is_some();
+        let sink_spec = self.sink_spec.clone();
         let active = Arc::clone(&self.active);
         let cancel_handle = Arc::clone(&self.cancel_handle);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -301,7 +422,10 @@ impl PySpeechStream {
             }
             let mut guard = active.lock().await;
             if let Some(stream) = guard.as_mut() {
-                stream.finish_in_place().await.map_err(to_py_err)?;
+                stream
+                    .finish_in_place()
+                    .await
+                    .map_err(|e| sink_spec.py_err(e))?;
             }
             Ok(())
         })
@@ -318,7 +442,7 @@ impl PySpeechStream {
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             Self::start_inner(
                 provider,
-                sink_spec,
+                sink_spec.clone(),
                 options,
                 Arc::clone(&active),
                 cancel_handle,
@@ -327,7 +451,7 @@ impl PySpeechStream {
             .await?;
             let mut guard = active.lock().await;
             if let Some(stream) = guard.as_mut() {
-                stream.feed(&text).await.map_err(to_py_err)?;
+                stream.feed(&text).await.map_err(|e| sink_spec.py_err(e))?;
             }
             Ok(())
         })
@@ -335,11 +459,15 @@ impl PySpeechStream {
 
     /// Flushes remaining buffered text and finishes according to `mode`.
     fn finish<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let sink_spec = self.sink_spec.clone();
         let active = Arc::clone(&self.active);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let mut guard = active.lock().await;
             if let Some(stream) = guard.as_mut() {
-                stream.finish_in_place().await.map_err(to_py_err)?;
+                stream
+                    .finish_in_place()
+                    .await
+                    .map_err(|e| sink_spec.py_err(e))?;
             }
             Ok(())
         })
@@ -347,11 +475,15 @@ impl PySpeechStream {
 
     /// Waits for background playback to complete (useful after `async_queue` exit).
     fn wait_closed<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let sink_spec = self.sink_spec.clone();
         let active = Arc::clone(&self.active);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let mut guard = active.lock().await;
             if let Some(stream) = guard.as_mut() {
-                stream.wait_closed().await.map_err(to_py_err)?;
+                stream
+                    .wait_closed()
+                    .await
+                    .map_err(|e| sink_spec.py_err(e))?;
             }
             Ok(())
         })
@@ -560,7 +692,7 @@ impl PyVoiceClient {
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         *,
-        sink="speaker",
+        sink=None,
         wav_path=None,
         mode="sync_run",
         min_sentence_chars=20,
@@ -575,7 +707,7 @@ impl PyVoiceClient {
     ))]
     fn stream(
         &self,
-        sink: &str,
+        sink: Option<&Bound<'_, PyAny>>,
         wav_path: Option<String>,
         mode: &str,
         min_sentence_chars: usize,
@@ -588,7 +720,10 @@ impl PyVoiceClient {
         sample_rate: Option<u32>,
         channels: Option<u16>,
     ) -> PyResult<PySpeechStream> {
-        let sink_spec = parse_sink(sink, wav_path)?;
+        let sink_spec = match sink {
+            Some(sink) => parse_sink(sink, wav_path)?,
+            None => SinkSpec::Speaker,
+        };
         let parsed_mode = parse_mode(mode)?;
         let template = build_request(
             String::new(),

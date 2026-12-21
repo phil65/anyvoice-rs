@@ -44,10 +44,24 @@ async with VoiceClient.edge().stream() as speech:
 
 | Argument | Default | |
 |---|---|---|
-| `sink` | `"speaker"` | or `"wav"` with `wav_path`, or `"memory"`: then `speech.audio()` is the result |
+| `sink` | `"speaker"` | or `"wav"` with `wav_path`, or `"memory"`: then `speech.audio()` is the result. Or a function, see below |
 | `mode` | `"sync_run"` | the end of the block waits until everything was played. `"sync_sentence"`: each `feed` waits for its sentences. `"async_queue"`: nothing waits; use `await speech.wait_closed()`. |
 | `prefetch` | 2 | sentences to fetch ahead |
 | `min_sentence_chars` | 20 | shorter sentences are joined with the next |
+
+A function as `sink` gets each piece of audio as an `Audio` as soon as it arrives, for example to send it
+over a WebSocket. It runs on the event loop that started the stream, so it may use that loop's objects (an
+`asyncio.Queue`, say). When it is `async`, the next piece waits until it returns, and `cancel()` cancels it. An
+exception in it ends the stream and comes out of `feed` or the end of the block unchanged.
+
+```python
+async def send(audio: Audio) -> None:
+    await websocket.send(audio.pcm_bytes())
+
+async with VoiceClient.edge().stream(sink=send) as speech:
+    async for token in tokens:
+        await speech.feed(token)
+```
 
 The [options](providers.md#options) of `synthesize` work here, too. `await speech.cancel()` stops at once, and so
 does an exception in the block.
