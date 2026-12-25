@@ -170,6 +170,57 @@ where
     }
 }
 
+#[cfg(feature = "playback")]
+fn run_speaker_loop(
+    rx: std::sync::mpsc::Receiver<Vec<f32>>,
+    queue_bg: &Mutex<std::collections::VecDeque<f32>>,
+    cancelled_bg: &std::sync::atomic::AtomicBool,
+    max_queue_samples: usize,
+) {
+    use std::sync::atomic::Ordering;
+
+    while let Ok(buf) = rx.recv() {
+        if cancelled_bg.load(Ordering::Acquire) {
+            break;
+        }
+        {
+            let mut q = queue_bg.lock().unwrap_or_else(|e| e.into_inner());
+            q.extend(buf);
+        }
+        // Apply backpressure once ~1 s of audio is buffered so `SpeechStream` prefetch
+        // bounds ahead-of-playback synthesis requests and memory usage.
+        while !cancelled_bg.load(Ordering::Acquire) {
+            let len = queue_bg.lock().unwrap_or_else(|e| e.into_inner()).len();
+            if len < max_queue_samples {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if cancelled_bg.load(Ordering::Acquire) {
+            break;
+        }
+    }
+    if !cancelled_bg.load(Ordering::Acquire) {
+        // Drain remaining audio smoothly before dropping stream.
+        loop {
+            if cancelled_bg.load(Ordering::Acquire) {
+                break;
+            }
+            let empty = queue_bg
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty();
+            if empty {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        if !cancelled_bg.load(Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+    }
+}
+
 /// Speaker playback sink backed by `cpal` (cross-platform, no PortAudio dependency).
 #[cfg(feature = "playback")]
 pub struct SpeakerSink {
@@ -178,6 +229,7 @@ pub struct SpeakerSink {
     cancelled: Arc<std::sync::atomic::AtomicBool>,
     device_format: AudioFormat,
     handle: Option<std::thread::JoinHandle<Result<()>>>,
+    finished: bool,
 }
 
 #[cfg(feature = "playback")]
@@ -201,8 +253,9 @@ impl SpeakerSink {
         let sample_rate = supported.sample_rate();
         let channels = supported.channels();
         let device_format = AudioFormat::new(sample_rate, channels);
+        let max_queue_samples = (sample_rate as usize * channels as usize).max(1);
 
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(32);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(0);
         let queue = Arc::new(Mutex::new(VecDeque::<f32>::new()));
         let cancelled = Arc::new(AtomicBool::new(false));
         let queue_bg = Arc::clone(&queue);
@@ -220,7 +273,7 @@ impl SpeakerSink {
                 let stream_res = device.build_output_stream(
                     config,
                     move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                        if c_cb.load(Ordering::Relaxed) {
+                        if c_cb.load(Ordering::Acquire) {
                             data.fill(0.0);
                             return;
                         }
@@ -257,32 +310,7 @@ impl SpeakerSink {
                     }
                 };
 
-                while let Ok(buf) = rx.recv() {
-                    if cancelled_bg.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let mut q = queue_bg.lock().unwrap_or_else(|e| e.into_inner());
-                    q.extend(buf);
-                }
-                if !cancelled_bg.load(Ordering::Relaxed) {
-                    // Drain remaining audio smoothly before dropping stream.
-                    loop {
-                        if cancelled_bg.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let empty = queue_bg
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .is_empty();
-                        if empty {
-                            break;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(15));
-                    }
-                    if !cancelled_bg.load(Ordering::Relaxed) {
-                        std::thread::sleep(std::time::Duration::from_millis(40));
-                    }
-                }
+                run_speaker_loop(rx, &queue_bg, &cancelled_bg, max_queue_samples);
                 drop(stream);
                 Ok(())
             })?;
@@ -299,13 +327,14 @@ impl SpeakerSink {
             cancelled,
             device_format,
             handle: Some(handle),
+            finished: false,
         })
     }
 
     /// Immediately silences and discards any queued audio.
     pub fn abort(&mut self) {
         self.cancelled
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+            .store(true, std::sync::atomic::Ordering::Release);
         self.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.tx.take();
     }
@@ -314,8 +343,8 @@ impl SpeakerSink {
 #[cfg(feature = "playback")]
 impl Drop for SpeakerSink {
     fn drop(&mut self) {
-        // Dropping before `finish()` means cancellation/abort: cut off buffered audio immediately.
-        if self.tx.is_some() {
+        // Dropping before `finish()` completes means cancellation/abort: cut off audio immediately.
+        if !self.finished {
             self.abort();
         }
     }
@@ -346,7 +375,7 @@ impl AudioSink for SpeakerSink {
         let queue = Arc::clone(&self.queue);
         let cancelled = Arc::clone(&self.cancelled);
         tokio::task::spawn_blocking(move || {
-            while !cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            while !cancelled.load(std::sync::atomic::Ordering::Acquire) {
                 let empty = queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
                 if empty {
                     break;
@@ -367,6 +396,182 @@ impl AudioSink for SpeakerSink {
                 .map_err(|e| crate::error::Error::Playback(format!("speaker join error: {e}")))?
                 .map_err(|_| crate::error::Error::Playback("speaker thread panicked".into()))??;
         }
+        self.finished = true;
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "playback"))]
+mod playback_tests {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::stream::{SpeechStream, SpeechStreamOptions};
+    use crate::types::{SynthesisRequest, TtsProvider, VoiceInfo};
+
+    fn fake_speaker_sink(
+        device_format: AudioFormat,
+    ) -> (SpeakerSink, Arc<AtomicUsize>, Arc<AtomicBool>) {
+        let max_queue_samples =
+            (device_format.sample_rate as usize * device_format.channels as usize).max(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(0);
+        let queue = Arc::new(Mutex::new(VecDeque::<f32>::new()));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let heard_samples = Arc::new(AtomicUsize::new(0));
+        let speaker_done = Arc::new(AtomicBool::new(false));
+
+        let queue_bg = Arc::clone(&queue);
+        let cancelled_bg = Arc::clone(&cancelled);
+        let heard_bg = Arc::clone(&heard_samples);
+        let done_bg = Arc::clone(&speaker_done);
+        let samples_per_10ms = max_queue_samples / 100;
+
+        let handle = std::thread::spawn(move || -> Result<()> {
+            let stop_cb = Arc::new(AtomicBool::new(false));
+            let stop_cb_thread = Arc::clone(&stop_cb);
+            let q_cb = Arc::clone(&queue_bg);
+            let c_cb = Arc::clone(&cancelled_bg);
+            let cb_thread = std::thread::spawn(move || {
+                let start = Instant::now();
+                let mut tick = 0u32;
+                while !stop_cb_thread.load(Ordering::Acquire) {
+                    tick += 1;
+                    if !c_cb.load(Ordering::Acquire) {
+                        let mut q = q_cb.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut loud = 0usize;
+                        for _ in 0..samples_per_10ms {
+                            if let Some(s) = q.pop_front()
+                                && s != 0.0
+                            {
+                                loud += 1;
+                            }
+                        }
+                        heard_bg.fetch_add(loud, Ordering::Relaxed);
+                    }
+                    let next = start + Duration::from_millis(10) * tick;
+                    if let Some(wait) = next.checked_duration_since(Instant::now()) {
+                        std::thread::sleep(wait);
+                    }
+                }
+            });
+
+            run_speaker_loop(rx, &queue_bg, &cancelled_bg, max_queue_samples);
+            stop_cb.store(true, Ordering::Release);
+            let _ = cb_thread.join();
+            done_bg.store(true, Ordering::Release);
+            Ok(())
+        });
+
+        let sink = SpeakerSink {
+            tx: Some(tx),
+            queue,
+            cancelled,
+            device_format,
+            handle: Some(handle),
+            finished: false,
+        };
+        (sink, heard_samples, speaker_done)
+    }
+
+    struct CountingToneProvider {
+        requests: Arc<AtomicUsize>,
+        samples_per_sentence: usize,
+    }
+
+    #[async_trait]
+    impl TtsProvider for CountingToneProvider {
+        fn id(&self) -> &'static str {
+            "counting-tone"
+        }
+
+        async fn synthesize(&self, _req: &SynthesisRequest) -> Result<Audio> {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            Ok(Audio::new(
+                vec![4096; self.samples_per_sentence],
+                AudioFormat::PCM_24KHZ_MONO,
+            ))
+        }
+
+        async fn list_voices(&self) -> Result<Vec<VoiceInfo>> {
+            Ok(vec![])
+        }
+    }
+
+    #[tokio::test]
+    async fn speaker_sink_cancel_during_finish_stops_playback_immediately() {
+        let fmt = AudioFormat::new(24_000, 1);
+        let (sink, heard, speaker_done) = fake_speaker_sink(fmt);
+        let requests = Arc::new(AtomicUsize::new(0));
+        // Single 0.8 s sentence fits under the 1 s buffer so `write()` finishes immediately
+        // and `SpeakerSink::finish()` takes `self.tx` and enters the drain loop.
+        let mut stream = SpeechStream::new(
+            Arc::new(CountingToneProvider {
+                requests: Arc::clone(&requests),
+                samples_per_sentence: 19_200,
+            }),
+            sink,
+            SpeechStreamOptions {
+                min_sentence_chars: 5,
+                prefetch: 2,
+                ..Default::default()
+            },
+        );
+        stream.feed("First sentence.").await.unwrap();
+        let cancel_handle = stream.cancel_handle().unwrap();
+        let finish_task = tokio::spawn(async move { stream.finish().await });
+
+        // Wait until `finish()` is inside the drain loop (after `self.tx.take()`), then cancel.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        cancel_handle.cancel();
+        let _ = finish_task.await;
+
+        // Speaker thread must stop promptly after cancel, not play all 0.8 seconds.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            speaker_done.load(Ordering::Acquire),
+            "speaker thread must exit promptly on cancel during finish()"
+        );
+        // Must have heard far less than 0.5 s (12,000 samples) of the 0.8 s clip.
+        assert!(
+            heard.load(Ordering::Relaxed) < 12_000,
+            "heard {} samples; cancel did not cut off audio",
+            heard.load(Ordering::Relaxed)
+        );
+    }
+
+    #[tokio::test]
+    async fn speaker_sink_backpressure_limits_prefetch_ahead_of_playback() {
+        let fmt = AudioFormat::new(24_000, 1);
+        let (sink, _heard, _speaker_done) = fake_speaker_sink(fmt);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let mut stream = SpeechStream::new(
+            Arc::new(CountingToneProvider {
+                requests: Arc::clone(&requests),
+                samples_per_sentence: 24_000, // 1 s per sentence
+            }),
+            sink,
+            SpeechStreamOptions {
+                min_sentence_chars: 5,
+                prefetch: 1,
+                ..Default::default()
+            },
+        );
+
+        let text = (1..=20)
+            .map(|i| format!("Sentence number {i}. "))
+            .collect::<String>();
+        let feed_res = tokio::time::timeout(Duration::from_millis(300), stream.feed(&text)).await;
+        assert!(
+            feed_res.is_err(),
+            "feed() should experience backpressure instead of requesting all 20 sentences immediately"
+        );
+        let made = requests.load(Ordering::SeqCst);
+        stream.cancel();
+        assert!(
+            made < 10,
+            "expected backpressure to cap ahead-of-playback requests (< 10), got {made}"
+        );
     }
 }

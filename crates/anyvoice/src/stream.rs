@@ -216,19 +216,20 @@ impl<P: TtsProvider + 'static> SpeechStream<P> {
 
     /// Awaits completion of the background synthesis/playback task (useful after [`StreamMode::AsyncQueue`] `finish`).
     pub async fn wait_closed(&mut self) -> Result<()> {
-        if let Some(handle) = self.sink_task.take() {
-            match handle.await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(Error::Cancelled)) if self.cancelled.load(Ordering::Relaxed) => Ok(()),
-                Ok(Err(e)) => Err(e),
-                Err(e) if e.is_cancelled() && self.cancelled.load(Ordering::Relaxed) => Ok(()),
-                Err(e) => Err(Error::Provider {
-                    provider: "stream",
-                    message: format!("sink task failed: {e}"),
-                }),
-            }
-        } else {
-            Ok(())
+        let Some(handle) = self.sink_task.as_mut() else {
+            return Ok(());
+        };
+        let result = handle.await;
+        self.sink_task = None;
+        match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(Error::Cancelled)) if self.cancelled.load(Ordering::Relaxed) => Ok(()),
+            Ok(Err(e)) => Err(e),
+            Err(e) if e.is_cancelled() && self.cancelled.load(Ordering::Relaxed) => Ok(()),
+            Err(e) => Err(Error::Provider {
+                provider: "stream",
+                message: format!("sink task failed: {e}"),
+            }),
         }
     }
 
@@ -253,7 +254,10 @@ impl<P: TtsProvider + 'static> SpeechStream<P> {
     }
 
     async fn enqueue_sentence(&mut self, sentence: String) -> Result<()> {
-        let Some(tx) = &self.sentence_tx else {
+        let Some(tx) = self.sentence_tx.clone() else {
+            if !self.cancelled.load(Ordering::Relaxed) {
+                self.wait_closed().await?;
+            }
             return Err(Error::Cancelled);
         };
         let (chunk_tx, chunk_rx) = mpsc::channel::<Result<AudioChunk>>(8);
@@ -265,12 +269,22 @@ impl<P: TtsProvider + 'static> SpeechStream<P> {
         };
 
         // Backpressure happens here once `prefetch` sentences are already queued/running.
-        tx.send(QueuedSentence {
-            chunks: chunk_rx,
-            done: done_tx,
-        })
-        .await
-        .map_err(|_| Error::Cancelled)?;
+        if tx
+            .send(QueuedSentence {
+                chunks: chunk_rx,
+                done: done_tx,
+            })
+            .await
+            .is_err()
+        {
+            drop(tx);
+            self.sentence_tx.take();
+            if !self.cancelled.load(Ordering::Relaxed) {
+                self.wait_closed().await?;
+            }
+            return Err(Error::Cancelled);
+        }
+        drop(tx);
 
         let provider = Arc::clone(&self.provider);
         let mut req = self.template.clone();
@@ -281,25 +295,41 @@ impl<P: TtsProvider + 'static> SpeechStream<P> {
             if cancelled.load(Ordering::Relaxed) {
                 return;
             }
-            match provider.synthesize_stream(&req).await {
-                Ok(mut stream) => {
-                    while let Some(item) = stream.next().await {
-                        if cancelled.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        if chunk_tx.send(item).await.is_err() {
-                            break;
+            let work = async {
+                match provider.synthesize_stream(&req).await {
+                    Ok(mut stream) => {
+                        while let Some(item) = stream.next().await {
+                            if cancelled.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if chunk_tx.send(item).await.is_err() {
+                                break;
+                            }
                         }
                     }
+                    Err(e) => {
+                        let _ = chunk_tx.send(Err(e)).await;
+                    }
                 }
-                Err(e) => {
-                    let _ = chunk_tx.send(Err(e)).await;
-                }
+            };
+            tokio::select! {
+                biased;
+                () = chunk_tx.closed() => {}
+                () = work => {}
             }
         });
 
         if let Some(rx) = done_rx {
-            rx.await.map_err(|_| Error::Cancelled)??;
+            match rx.await {
+                Ok(res) => res?,
+                Err(_) => {
+                    self.sentence_tx.take();
+                    if !self.cancelled.load(Ordering::Relaxed) {
+                        self.wait_closed().await?;
+                    }
+                    return Err(Error::Cancelled);
+                }
+            }
         }
         Ok(())
     }
@@ -481,5 +511,200 @@ mod tests {
         // Returns immediately while Alpha is still sleeping 30ms.
         stream.wait_closed().await.unwrap();
         assert_eq!(*seen.lock().unwrap(), vec![b'A' as i16]);
+    }
+
+    struct FailingProvider;
+
+    #[async_trait]
+    impl TtsProvider for FailingProvider {
+        fn id(&self) -> &'static str {
+            "failing"
+        }
+
+        async fn synthesize(&self, _req: &SynthesisRequest) -> Result<Audio> {
+            Err(Error::Provider {
+                provider: "failing",
+                message: "HTTP 401 Unauthorized".into(),
+            })
+        }
+
+        async fn list_voices(&self) -> Result<Vec<VoiceInfo>> {
+            Ok(vec![])
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_error_is_not_masked_as_cancelled() {
+        for mode in [
+            StreamMode::SyncRun,
+            StreamMode::AsyncQueue,
+            StreamMode::SyncSentence,
+        ] {
+            let mut stream = SpeechStream::new(
+                Arc::new(FailingProvider),
+                SharedMemorySink::new(),
+                SpeechStreamOptions {
+                    min_sentence_chars: 5,
+                    mode,
+                    ..Default::default()
+                },
+            );
+            let mut err = None;
+            for tok in [
+                "This is the first sentence. ",
+                "This is the second sentence. ",
+                "And the third.",
+            ] {
+                if let Err(e) = stream.feed(tok).await {
+                    err = Some(e);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            if err.is_none() {
+                if let Err(e) = stream.finish_in_place().await {
+                    err = Some(e);
+                } else if let Err(e) = stream.wait_closed().await {
+                    err = Some(e);
+                }
+            }
+            let e = err.expect("stream must surface provider error");
+            assert!(
+                e.to_string().contains("401 Unauthorized"),
+                "mode {mode:?}: expected 401 error, got: {e}"
+            );
+        }
+    }
+
+    struct SlowSink {
+        dropped: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl AudioSink for SlowSink {
+        async fn write(&mut self, _chunk: AudioChunk) -> Result<()> {
+            Ok(())
+        }
+
+        async fn finish(&mut self) -> Result<()> {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            Ok(())
+        }
+    }
+
+    impl Drop for SlowSink {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn timeout_in_finish_cancels_sink_and_timeout_in_wait_closed_keeps_handle() {
+        // 1. Timeout on `finish()` drops `SpeechStream` and must cancel the sink task.
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut stream = SpeechStream::new(
+            Arc::new(FakeProvider),
+            SlowSink {
+                dropped: Arc::clone(&dropped),
+            },
+            SpeechStreamOptions {
+                min_sentence_chars: 5,
+                ..Default::default()
+            },
+        );
+        stream.feed("Hello world.").await.unwrap();
+        let res = tokio::time::timeout(std::time::Duration::from_millis(50), stream.finish()).await;
+        assert!(res.is_err(), "expected timeout");
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "sink task must be aborted when finish() future is dropped"
+        );
+
+        // 2. Timeout on `wait_closed()` must not detach the sink task.
+        let dropped2 = Arc::new(AtomicBool::new(false));
+        let mut stream2 = SpeechStream::new(
+            Arc::new(FakeProvider),
+            SlowSink {
+                dropped: Arc::clone(&dropped2),
+            },
+            SpeechStreamOptions {
+                min_sentence_chars: 5,
+                mode: StreamMode::AsyncQueue,
+                ..Default::default()
+            },
+        );
+        stream2.feed("Hello world.").await.unwrap();
+        stream2.finish_in_place().await.unwrap();
+        let res =
+            tokio::time::timeout(std::time::Duration::from_millis(50), stream2.wait_closed()).await;
+        assert!(res.is_err(), "expected timeout on first wait_closed");
+        // A second wait_closed() must still wait (not return Ok immediately while still playing).
+        let res2 =
+            tokio::time::timeout(std::time::Duration::from_millis(50), stream2.wait_closed()).await;
+        assert!(
+            res2.is_err(),
+            "second wait_closed() must still wait on active sink task"
+        );
+        stream2.cancel();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(dropped2.load(Ordering::SeqCst));
+    }
+
+    struct StalledProvider {
+        in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct InFlightGuard(Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl TtsProvider for StalledProvider {
+        fn id(&self) -> &'static str {
+            "stalled"
+        }
+
+        async fn synthesize(&self, _req: &SynthesisRequest) -> Result<Audio> {
+            self.in_flight.fetch_add(1, Ordering::SeqCst);
+            let _guard = InFlightGuard(Arc::clone(&self.in_flight));
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+
+        async fn list_voices(&self) -> Result<Vec<VoiceInfo>> {
+            Ok(vec![])
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_aborts_in_flight_provider_requests() {
+        let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut stream = SpeechStream::new(
+            Arc::new(StalledProvider {
+                in_flight: Arc::clone(&in_flight),
+            }),
+            SharedMemorySink::new(),
+            SpeechStreamOptions {
+                min_sentence_chars: 5,
+                prefetch: 2,
+                ..Default::default()
+            },
+        );
+        stream.feed("First sentence here. ").await.unwrap();
+        stream.feed("Second sentence here. ").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(in_flight.load(Ordering::SeqCst), 2);
+
+        stream.cancel();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(
+            in_flight.load(Ordering::SeqCst),
+            0,
+            "in-flight provider requests must be aborted on cancel()"
+        );
     }
 }

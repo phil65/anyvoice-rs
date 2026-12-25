@@ -263,6 +263,76 @@ async def test_memory_stream_empty_lifecycle_and_cancel() -> None:
     await bg.wait_closed()
 
 
+async def test_feed_after_cancel_raises_and_does_not_restart(pcm_server: str) -> None:
+    chunks: list[Audio] = []
+    tts = VoiceClient.openai(base_url=pcm_server, api_key="test")
+    stream = tts.stream(sink=chunks.append, mode="sync_sentence")  # type: ignore[arg-type]
+    await stream.feed(TWO_SENTENCES[0])
+    before_cancel = len(chunks)
+    assert before_cancel > 0
+
+    await stream.cancel()
+    with pytest.raises(RuntimeError, match="cancelled"):
+        await stream.feed(TWO_SENTENCES[1])
+    assert len(chunks) == before_cancel
+
+
+async def test_timeout_in_aexit_and_wait_closed_cancels_stream(pcm_server: str) -> None:
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def slow_sink(audio: Audio) -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    tts = VoiceClient.openai(base_url=pcm_server, api_key="test")
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.2):
+            async with tts.stream(sink=slow_sink, mode="sync_run") as stream:
+                await stream.feed(TWO_SENTENCES[0])
+                await asyncio.wait_for(started.wait(), 5)
+    await asyncio.wait_for(cancelled.wait(), 5)
+
+    # Also verify timeout in wait_closed() cancels background async_queue playback.
+    started2 = asyncio.Event()
+    cancelled2 = asyncio.Event()
+
+    async def slow_sink2(audio: Audio) -> None:
+        started2.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled2.set()
+            raise
+
+    async with tts.stream(sink=slow_sink2, mode="async_queue") as stream2:
+        await stream2.feed(TWO_SENTENCES[0])
+    await asyncio.wait_for(started2.wait(), 5)
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.1):
+            await stream2.wait_closed()
+    await asyncio.wait_for(cancelled2.wait(), 5)
+
+
+@pytest.mark.parametrize("mode", ["sync_run", "async_queue", "sync_sentence"])
+async def test_provider_error_surfaces_instead_of_cancelled(
+    server: tuple[str, list[str]], mode: str
+) -> None:
+    url, _ = server
+    tts = VoiceClient.openai(base_url=url, api_key="test")
+    stream = tts.stream(sink="memory", mode=mode)
+    with pytest.raises(RuntimeError, match="HTTP 400"):
+        async with stream:
+            for text in TWO_SENTENCES:
+                await stream.feed(text)
+                await asyncio.sleep(0.05)
+        await stream.wait_closed()
+
+
 @pytest.mark.skipif(os.environ.get("ANYVOICE_LIVE") != "1", reason="set ANYVOICE_LIVE=1 for live network test")
 async def test_live_edge_synthesis_and_cache(tmp_path: Path) -> None:
     tts = VoiceClient.edge().with_cache(str(tmp_path / "cache"))
