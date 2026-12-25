@@ -39,7 +39,7 @@ impl SentenceSplitter {
         while let Some(split_idx) = self.find_split_point() {
             let sentence = self.buffer[..split_idx].trim().to_string();
             self.buffer = self.buffer[split_idx..].trim_start().to_string();
-            if !sentence.is_empty() {
+            if has_speakable_text(&sentence) {
                 out.push(sentence);
             }
         }
@@ -50,7 +50,11 @@ impl SentenceSplitter {
     pub fn flush(&mut self) -> Option<String> {
         let rest = self.buffer.trim().to_string();
         self.buffer.clear();
-        if rest.is_empty() { None } else { Some(rest) }
+        if has_speakable_text(&rest) {
+            Some(rest)
+        } else {
+            None
+        }
     }
 
     /// Drops any buffered text without emitting.
@@ -60,7 +64,6 @@ impl SentenceSplitter {
 
     fn find_split_point(&self) -> Option<usize> {
         let s = self.buffer.as_str();
-        let bytes = s.as_bytes();
         let mut char_count = 0usize;
         let mut iter = s.char_indices().peekable();
 
@@ -119,16 +122,12 @@ impl SentenceSplitter {
 
             if ch == '.' && !is_ellipsis {
                 // Skip decimal / version numbers like `3.14` or `v0.5.1` (handled above when digit follows,
-                // plus guard trailing dot after URL or abbreviation).
-                if is_abbreviation_before(s, idx) || is_inside_url(s, idx) {
+                // plus guard trailing dot after URL, abbreviation, or single-letter initial).
+                if is_abbreviation_before(s, idx)
+                    || is_inside_url(s, idx)
+                    || is_initial_before(s, idx)
+                {
                     continue;
-                }
-                // Guard single-letter initials like "J. R. R. Tolkien"
-                if idx >= 1 && bytes[idx - 1].is_ascii_alphabetic() {
-                    let prev_start = idx.saturating_sub(2);
-                    if idx == 1 || !bytes[prev_start].is_ascii_alphabetic() {
-                        continue;
-                    }
                 }
             }
 
@@ -138,6 +137,21 @@ impl SentenceSplitter {
         }
         None
     }
+}
+
+fn has_speakable_text(s: &str) -> bool {
+    s.chars().any(char::is_alphanumeric)
+}
+
+fn is_initial_before(s: &str, dot_idx: usize) -> bool {
+    let prefix = &s[..dot_idx];
+    let token = prefix
+        .rsplit(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | '"' | '.' | '-'))
+        .next()
+        .unwrap_or("")
+        .trim_start_matches(['\'', '‘', '“']);
+    let mut chars = token.chars();
+    chars.next().is_some_and(char::is_alphabetic) && chars.next().is_none()
 }
 
 fn is_abbreviation_before(s: &str, dot_idx: usize) -> bool {
@@ -196,5 +210,91 @@ mod tests {
             out.push(last);
         }
         assert_eq!(out, vec!["Hello world, this works!", "Next one."]);
+    }
+
+    #[test]
+    fn splits_after_unicode_words_contractions_and_alphanumeric_tokens() {
+        for (input, expected) in [
+            (
+                "Das ist wirklich sehr schön. Danach gehen wir nach Hause.",
+                vec![
+                    "Das ist wirklich sehr schön.",
+                    "Danach gehen wir nach Hause.",
+                ],
+            ),
+            (
+                "Wir wohnen in dieser Straße. Danach gehen wir nach Hause.",
+                vec![
+                    "Wir wohnen in dieser Straße.",
+                    "Danach gehen wir nach Hause.",
+                ],
+            ),
+            (
+                "C'est la fin de la soirée. Ensuite nous rentrons.",
+                vec!["C'est la fin de la soirée.", "Ensuite nous rentrons."],
+            ),
+            (
+                "Bis bald und viele Grüße. Danach gehen wir.",
+                vec!["Bis bald und viele Grüße.", "Danach gehen wir."],
+            ),
+            (
+                "You should not, I really don't. That is all I can say.",
+                vec!["You should not, I really don't.", "That is all I can say."],
+            ),
+            (
+                "Tell me whose idea it's. That is all I can say.",
+                vec!["Tell me whose idea it's.", "That is all I can say."],
+            ),
+            (
+                "We live in the flat number 4b. That is all I can say.",
+                vec!["We live in the flat number 4b.", "That is all I can say."],
+            ),
+        ] {
+            assert_eq!(split_sentences(input, 20), expected, "input: {input}");
+        }
+
+        // True single-letter initials must still not split.
+        assert_eq!(
+            split_sentences("I went there with J. R. R. Tolkien. Then we left.", 20),
+            vec!["I went there with J. R. R. Tolkien.", "Then we left."]
+        );
+        assert_eq!(
+            split_sentences("We read J.-P. Sartre yesterday. It was great.", 10),
+            vec!["We read J.-P. Sartre yesterday.", "It was great."]
+        );
+    }
+
+    #[test]
+    fn drops_non_alphanumeric_lines_and_trailing_punctuation() {
+        let mut s = SentenceSplitter::new(5);
+        let mut out = Vec::new();
+        for tok in [
+            "First part. ",
+            "It is over.\n",
+            "---\n",
+            "```\n",
+            "🎉\n",
+            "Second part. ",
+            "Goes on. ",
+            "And ends.\n---",
+        ] {
+            out.extend(s.push(tok));
+        }
+        if let Some(last) = s.flush() {
+            out.push(last);
+        }
+        assert_eq!(
+            out,
+            vec![
+                "First part.",
+                "It is over.",
+                "Second part.",
+                "Goes on.",
+                "And ends.",
+            ]
+        );
+        assert!(split_sentences("---", 5).is_empty());
+        assert!(split_sentences("🎉 🔥", 5).is_empty());
+        assert_eq!(split_sentences("你好！世界。", 2), vec!["你好！", "世界。"]);
     }
 }
