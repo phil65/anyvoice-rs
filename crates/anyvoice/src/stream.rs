@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::StreamExt;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::audio::AudioChunk;
@@ -93,6 +93,8 @@ pub struct SpeechStream<P: TtsProvider + 'static> {
     // while strictly preserving sentence order in the sink task.
     sentence_tx: Option<mpsc::Sender<QueuedSentence>>,
     sink_task: Option<JoinHandle<Result<()>>>,
+    /// Closed as soon as the sink task has ended in any way (it owns the sender).
+    sink_ended: watch::Receiver<()>,
 }
 
 impl<P: TtsProvider + 'static> SpeechStream<P> {
@@ -108,7 +110,10 @@ impl<P: TtsProvider + 'static> SpeechStream<P> {
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancel_sink = Arc::clone(&cancelled);
 
+        let (ended_tx, sink_ended) = watch::channel(());
+
         let sink_task = tokio::spawn(async move {
+            let _ended = ended_tx;
             // Audio written so far (µs): each sentence's timings are shifted by where it starts.
             let mut written_us: u64 = 0;
             while let Some(mut item) = sentence_rx.recv().await {
@@ -176,6 +181,7 @@ impl<P: TtsProvider + 'static> SpeechStream<P> {
             cancelled,
             sentence_tx: Some(sentence_tx),
             sink_task: Some(sink_task),
+            sink_ended,
         }
     }
 
@@ -234,6 +240,15 @@ impl<P: TtsProvider + 'static> SpeechStream<P> {
                 message: format!("sink task failed: {e}"),
             }),
         }
+    }
+
+    /// Resolves when nothing more will be played: all is done, failed or cancelled.
+    ///
+    /// Unlike [`Self::wait_closed`], which then returns the result at once, the future doesn't borrow
+    /// the stream, so that text can still be fed while something waits for it.
+    pub fn closed(&self) -> impl Future<Output = ()> + Send + use<P> {
+        let mut ended = self.sink_ended.clone();
+        async move { while ended.changed().await.is_ok() {} }
     }
 
     /// Returns a lock-free [`CancelHandle`] that can abort this stream even while `feed()` is awaiting.
@@ -664,6 +679,32 @@ mod tests {
         stream2.cancel();
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         assert!(dropped2.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn closed_does_not_keep_the_stream_from_going_on() {
+        for cancel in [false, true] {
+            let sink = SharedMemorySink::new();
+            let mut stream = SpeechStream::new(
+                Arc::new(FakeProvider),
+                sink.clone(),
+                SpeechStreamOptions {
+                    min_sentence_chars: 3,
+                    ..Default::default()
+                },
+            );
+            let mut closed = Box::pin(stream.closed());
+            stream.feed("One. ").await.unwrap();
+            assert!(futures::poll!(&mut closed).is_pending());
+            if cancel {
+                stream.cancel();
+            } else {
+                stream.finish_in_place().await.unwrap();
+                assert_eq!(sink.snapshot().samples.len(), 4);
+            }
+            let limit = std::time::Duration::from_secs(5);
+            tokio::time::timeout(limit, closed).await.unwrap();
+        }
     }
 
     /// Answers after 20 ms and notes the texts in the order of the requests.

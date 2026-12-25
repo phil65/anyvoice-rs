@@ -277,6 +277,22 @@ async def test_callback_exception_stays_the_same_when_raised_again(pcm_server: s
                 await stream.feed(TWO_SENTENCES[0])
 
 
+@pytest.mark.parametrize("mode", ["sync_run", "async_queue"])
+async def test_text_can_be_fed_while_something_waits_for_the_end(
+    pcm_server: str, mode: str
+) -> None:
+    tts = VoiceClient.openai(base_url=pcm_server, api_key="test")
+    chunks: list[Audio] = []
+    async with asyncio.timeout(5):
+        async with tts.stream(sink=chunks.append, mode=mode) as stream:  # type: ignore[arg-type]
+            closed = stream.wait_closed()
+            for text in TWO_SENTENCES:
+                await stream.feed(text)
+            assert not closed.done()
+        await closed
+    assert sum(c.duration_ms for c in chunks) == 200
+
+
 async def test_timeout_in_feed_loses_no_sentence(pcm_server: str) -> None:
     async def slow_sink(audio: Audio) -> None:
         chunks.append(audio)

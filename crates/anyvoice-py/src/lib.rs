@@ -541,6 +541,11 @@ impl PySpeechStream {
         let cancelled = Arc::clone(&self.cancelled);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let mut drop_guard = CancelStreamOnDrop::new(cancel_handle, cancelled);
+            // Without the lock, so that `feed()` and `finish()` go on
+            let closed = active.lock().await.as_ref().map(CoreSpeechStream::closed);
+            if let Some(closed) = closed {
+                closed.await;
+            }
             let mut guard = active.lock().await;
             let res = if let Some(stream) = guard.as_mut() {
                 stream.wait_closed().await
