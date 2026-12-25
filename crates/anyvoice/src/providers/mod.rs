@@ -50,7 +50,6 @@ pub(crate) const DEFAULT_CONNECT_TIMEOUT: std::time::Duration = std::time::Durat
     feature = "deepgram",
     feature = "edge",
     feature = "elevenlabs",
-    feature = "gemini",
     feature = "openai"
 ))]
 pub(crate) const DEFAULT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -81,7 +80,6 @@ pub(crate) fn build_http_client(
     feature = "deepgram",
     feature = "edge",
     feature = "elevenlabs",
-    feature = "gemini",
     feature = "openai"
 ))]
 pub(crate) fn default_http_client() -> reqwest::Client {

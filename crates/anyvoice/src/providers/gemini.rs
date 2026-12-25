@@ -18,6 +18,9 @@ use crate::error::{Error, Result};
 use crate::types::{Gender, SynthesisRequest, TtsProvider, VoiceInfo};
 
 const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
+
+/// `generateContent` answers only when the whole clip is ready, which takes minutes for long texts.
+const DEFAULT_READ_TIMEOUT: Duration = Duration::from_mins(10);
 const DEFAULT_MODEL: &str = "gemini-2.5-flash-preview-tts";
 const DEFAULT_VOICE: &str = "Kore";
 
@@ -71,7 +74,7 @@ impl GeminiProvider {
     #[must_use]
     pub fn new(api_key: impl Into<String>) -> Self {
         Self {
-            client: super::default_http_client(),
+            client: super::build_http_client(super::DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT),
             api_key: SecretString::from(api_key.into()),
             base_url: DEFAULT_BASE_URL.to_string(),
             model: DEFAULT_MODEL.to_string(),
@@ -355,5 +358,17 @@ mod tests {
             AudioFormat::new(16_000, 2)
         );
         assert_eq!(parse_pcm_mime_format(""), AudioFormat::PCM_24KHZ_MONO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waits_longer_than_a_minute_for_the_whole_clip() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let provider = GeminiProvider::new("key")
+            .with_base_url(format!("http://{}", listener.local_addr().unwrap()));
+        let request = SynthesisRequest::new("a long text");
+        // Nobody answers; the paused clock jumps to the first timeout.
+        let result =
+            tokio::time::timeout(Duration::from_mins(5), provider.synthesize(&request)).await;
+        assert!(result.is_err(), "gave up early: {result:?}");
     }
 }
