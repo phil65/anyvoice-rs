@@ -1,6 +1,7 @@
 //! Async Python bindings for `anyvoice` via PyO3 + `pyo3-async-runtimes`.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 #[cfg(feature = "playback")]
@@ -277,6 +278,37 @@ impl PyAudio {
     }
 }
 
+/// Cancels an active `SpeechStream` if the awaiting Python future (`__aexit__`, `finish`, or
+/// `wait_closed`) is dropped before completing (e.g. `asyncio.timeout` or task cancellation).
+struct CancelStreamOnDrop {
+    cancel_handle: Option<Arc<StdMutex<Option<CancelHandle>>>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl CancelStreamOnDrop {
+    fn new(cancel_handle: Arc<StdMutex<Option<CancelHandle>>>, cancelled: Arc<AtomicBool>) -> Self {
+        Self {
+            cancel_handle: Some(cancel_handle),
+            cancelled,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.cancel_handle = None;
+    }
+}
+
+impl Drop for CancelStreamOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle_slot) = self.cancel_handle.take() {
+            self.cancelled.store(true, Ordering::Relaxed);
+            if let Some(handle) = handle_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                handle.cancel();
+            }
+        }
+    }
+}
+
 /// Pipelined streaming TTS session (async context manager).
 #[pyclass(name = "SpeechStream")]
 struct PySpeechStream {
@@ -286,19 +318,23 @@ struct PySpeechStream {
     mode_name: String,
     active: Arc<AsyncMutex<Option<CoreSpeechStream<DynProvider>>>>,
     cancel_handle: Arc<StdMutex<Option<CancelHandle>>>,
+    cancelled: Arc<AtomicBool>,
     memory_sink: Arc<StdMutex<Option<SharedMemorySink>>>,
 }
 
 impl PySpeechStream {
-    async fn start_inner(
+    async fn start_locked(
+        guard: &mut Option<CoreSpeechStream<DynProvider>>,
         provider: Arc<dyn TtsProvider>,
         sink_spec: SinkSpec,
         options: SpeechStreamOptions,
-        active: Arc<AsyncMutex<Option<CoreSpeechStream<DynProvider>>>>,
         cancel_handle: Arc<StdMutex<Option<CancelHandle>>>,
+        cancelled: Arc<AtomicBool>,
         memory_sink: Arc<StdMutex<Option<SharedMemorySink>>>,
     ) -> PyResult<()> {
-        let mut guard = active.lock().await;
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(to_py_err(anyvoice::Error::Cancelled));
+        }
         if guard.is_some() {
             return Ok(());
         }
@@ -314,6 +350,10 @@ impl PySpeechStream {
                             PyRuntimeError::new_err(format!("speaker init join error: {e}"))
                         })?
                         .map_err(to_py_err)?;
+                    if cancelled.load(Ordering::Relaxed) {
+                        drop(sink);
+                        return Err(to_py_err(anyvoice::Error::Cancelled));
+                    }
                     CoreSpeechStream::new(dyn_provider, sink, options)
                 }
                 #[cfg(not(feature = "playback"))]
@@ -342,6 +382,10 @@ impl PySpeechStream {
                 CoreSpeechStream::new(dyn_provider, sink, options)
             }
         };
+        if cancelled.load(Ordering::Relaxed) {
+            drop(stream);
+            return Err(to_py_err(anyvoice::Error::Cancelled));
+        }
         *cancel_handle.lock().unwrap_or_else(|e| e.into_inner()) = stream.cancel_handle();
         *guard = Some(stream);
         Ok(())
@@ -368,7 +412,7 @@ impl PySpeechStream {
     }
 
     fn __aenter__<'py>(slf: Py<Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let (provider, sink_spec, options, active, cancel_handle, memory_sink) = {
+        let (provider, sink_spec, options, active, cancel_handle, cancelled, memory_sink) = {
             let borrowed = slf.borrow(py);
             (
                 Arc::clone(&borrowed.provider),
@@ -376,16 +420,19 @@ impl PySpeechStream {
                 borrowed.options.clone(),
                 Arc::clone(&borrowed.active),
                 Arc::clone(&borrowed.cancel_handle),
+                Arc::clone(&borrowed.cancelled),
                 Arc::clone(&borrowed.memory_sink),
             )
         };
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            Self::start_inner(
+            let mut guard = active.lock().await;
+            Self::start_locked(
+                &mut guard,
                 provider,
                 sink_spec,
                 options,
-                active,
                 cancel_handle,
+                cancelled,
                 memory_sink,
             )
             .await?;
@@ -405,8 +452,10 @@ impl PySpeechStream {
         let sink_spec = self.sink_spec.clone();
         let active = Arc::clone(&self.active);
         let cancel_handle = Arc::clone(&self.cancel_handle);
+        let cancelled = Arc::clone(&self.cancelled);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             if had_exc {
+                cancelled.store(true, Ordering::Relaxed);
                 if let Some(handle) = cancel_handle
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -420,13 +469,16 @@ impl PySpeechStream {
                 }
                 return Ok(());
             }
+            let mut drop_guard =
+                CancelStreamOnDrop::new(Arc::clone(&cancel_handle), Arc::clone(&cancelled));
             let mut guard = active.lock().await;
-            if let Some(stream) = guard.as_mut() {
-                stream
-                    .finish_in_place()
-                    .await
-                    .map_err(|e| sink_spec.py_err(e))?;
-            }
+            let res = if let Some(stream) = guard.as_mut() {
+                stream.finish_in_place().await
+            } else {
+                Ok(())
+            };
+            drop_guard.disarm();
+            res.map_err(|e| sink_spec.py_err(e))?;
             Ok(())
         })
     }
@@ -438,20 +490,24 @@ impl PySpeechStream {
         let options = self.options.clone();
         let active = Arc::clone(&self.active);
         let cancel_handle = Arc::clone(&self.cancel_handle);
+        let cancelled = Arc::clone(&self.cancelled);
         let memory_sink = Arc::clone(&self.memory_sink);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            Self::start_inner(
+            let mut guard = active.lock().await;
+            Self::start_locked(
+                &mut guard,
                 provider,
                 sink_spec.clone(),
                 options,
-                Arc::clone(&active),
                 cancel_handle,
+                Arc::clone(&cancelled),
                 memory_sink,
             )
             .await?;
-            let mut guard = active.lock().await;
             if let Some(stream) = guard.as_mut() {
                 stream.feed(&text).await.map_err(|e| sink_spec.py_err(e))?;
+            } else {
+                return Err(to_py_err(anyvoice::Error::Cancelled));
             }
             Ok(())
         })
@@ -461,14 +517,18 @@ impl PySpeechStream {
     fn finish<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let sink_spec = self.sink_spec.clone();
         let active = Arc::clone(&self.active);
+        let cancel_handle = Arc::clone(&self.cancel_handle);
+        let cancelled = Arc::clone(&self.cancelled);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let mut drop_guard = CancelStreamOnDrop::new(cancel_handle, cancelled);
             let mut guard = active.lock().await;
-            if let Some(stream) = guard.as_mut() {
-                stream
-                    .finish_in_place()
-                    .await
-                    .map_err(|e| sink_spec.py_err(e))?;
-            }
+            let res = if let Some(stream) = guard.as_mut() {
+                stream.finish_in_place().await
+            } else {
+                Ok(())
+            };
+            drop_guard.disarm();
+            res.map_err(|e| sink_spec.py_err(e))?;
             Ok(())
         })
     }
@@ -477,20 +537,25 @@ impl PySpeechStream {
     fn wait_closed<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let sink_spec = self.sink_spec.clone();
         let active = Arc::clone(&self.active);
+        let cancel_handle = Arc::clone(&self.cancel_handle);
+        let cancelled = Arc::clone(&self.cancelled);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let mut drop_guard = CancelStreamOnDrop::new(cancel_handle, cancelled);
             let mut guard = active.lock().await;
-            if let Some(stream) = guard.as_mut() {
-                stream
-                    .wait_closed()
-                    .await
-                    .map_err(|e| sink_spec.py_err(e))?;
-            }
+            let res = if let Some(stream) = guard.as_mut() {
+                stream.wait_closed().await
+            } else {
+                Ok(())
+            };
+            drop_guard.disarm();
+            res.map_err(|e| sink_spec.py_err(e))?;
             Ok(())
         })
     }
 
     /// Immediately cancels all pending synthesis and cuts off active speaker playback.
     fn cancel<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.cancelled.store(true, Ordering::Relaxed);
         if let Some(handle) = self
             .cancel_handle
             .lock()
@@ -747,6 +812,7 @@ impl PyVoiceClient {
             mode_name: mode.to_string(),
             active: Arc::new(AsyncMutex::new(None)),
             cancel_handle: Arc::new(StdMutex::new(None)),
+            cancelled: Arc::new(AtomicBool::new(false)),
             memory_sink: Arc::new(StdMutex::new(None)),
         })
     }
