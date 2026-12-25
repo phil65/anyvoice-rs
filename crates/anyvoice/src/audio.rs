@@ -666,15 +666,24 @@ pub fn resample_stream(
                         chunk.format = st.target;
                         return Some((Ok(chunk), st));
                     }
+                    // Another format from here on: first the rest of the audio so far.
+                    let mut samples = match &mut st.resampler {
+                        Some(r) if r.source() != chunk.format => r.finish(),
+                        _ => Vec::new(),
+                    };
                     if chunk.format == st.target {
                         st.resampler = None;
+                        if !samples.is_empty() {
+                            samples.append(&mut chunk.samples);
+                            chunk.samples = samples;
+                        }
                         return Some((Ok(chunk), st));
                     }
                     let resampler = match &mut st.resampler {
                         Some(r) if r.source() == chunk.format => r,
                         slot => slot.insert(StreamResampler::new(chunk.format, st.target)),
                     };
-                    let samples = resampler.process(&chunk.samples);
+                    samples.append(&mut resampler.process(&chunk.samples));
                     if samples.is_empty() && chunk.timings.is_empty() {
                         continue;
                     }
@@ -824,6 +833,23 @@ mod tests {
                 actual, expected.samples,
                 "sample mismatch for target {target:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn resample_stream_keeps_the_tail_when_the_format_changes() {
+        let target = AudioFormat::new(48_000, 1);
+        for (rate, expected) in [(48_000, 600 + 100), (24_000, 600 + 200)] {
+            let chunks = [
+                AudioChunk::new(vec![5; 100], AudioFormat::new(8_000, 1)),
+                AudioChunk::new(vec![5; 100], AudioFormat::new(rate, 1)),
+            ];
+            let stream: crate::types::AudioStream = Box::pin(futures::stream::iter(chunks.map(Ok)));
+            let samples: usize = resample_stream(stream, target)
+                .map(|c| c.unwrap().samples.len())
+                .fold(0, |sum, n| async move { sum + n })
+                .await;
+            assert_eq!(samples, expected, "8 kHz, then {rate} Hz");
         }
     }
 }

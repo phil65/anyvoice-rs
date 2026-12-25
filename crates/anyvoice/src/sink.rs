@@ -550,10 +550,24 @@ mod playback_tests {
             queue,
             cancelled,
             device_format,
+            resampler: None,
             handle: Some(handle),
             finished: false,
         };
         (sink, heard_samples, speaker_done)
+    }
+
+    #[tokio::test]
+    async fn speaker_plays_every_frame_of_small_resampled_chunks() {
+        let (mut sink, heard, _) = fake_speaker_sink(AudioFormat::new(48_000, 2));
+        // 100 ms at 24 kHz in chunks of 7 samples; the last output frame comes from `finish()`.
+        for piece in [1000_i16; 2400].chunks(7) {
+            sink.write(AudioChunk::new(piece.to_vec(), AudioFormat::PCM_24KHZ_MONO))
+                .await
+                .unwrap();
+        }
+        sink.finish().await.unwrap();
+        assert_eq!(heard.load(Ordering::Relaxed), 4800 * 2);
     }
 
     struct CountingToneProvider {
