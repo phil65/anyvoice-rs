@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
-use crate::audio::{Audio, AudioChunk, AudioFormat, WordTiming};
+use crate::audio::{Audio, AudioChunk, AudioFormat, StreamResampler, WordTiming};
 use crate::error::Result;
 
 /// Destination for streamed [`AudioChunk`]s produced by a [`crate::SpeechStream`] or provider.
@@ -29,28 +29,60 @@ pub trait AudioSink: Send {
 #[derive(Debug, Default)]
 pub struct MemorySink {
     audio: Option<Audio>,
+    resampler: Option<StreamResampler>,
 }
 
 impl MemorySink {
     /// Creates an empty memory sink.
     #[must_use]
     pub fn new() -> Self {
-        Self { audio: None }
+        Self {
+            audio: None,
+            resampler: None,
+        }
     }
 
-    /// Consumes the sink and returns the accumulated [`Audio`] clip.
-    #[must_use]
-    pub fn into_audio(self) -> Audio {
-        self.audio
-            .unwrap_or_else(|| Audio::new(Vec::new(), AudioFormat::PCM_24KHZ_MONO))
+    fn flush_resampler(&mut self) {
+        if let (Some(acc), Some(mut r)) = (&mut self.audio, self.resampler.take()) {
+            let tail = r.finish();
+            if !tail.is_empty() {
+                acc.samples.extend_from_slice(&tail);
+            }
+        }
     }
-}
 
-#[async_trait]
-impl AudioSink for MemorySink {
-    async fn write(&mut self, chunk: AudioChunk) -> Result<()> {
+    fn push_chunk(&mut self, chunk: AudioChunk) {
         match &mut self.audio {
-            Some(acc) => acc.append_chunk(chunk),
+            Some(acc) => {
+                if chunk.format == acc.format {
+                    if let Some(mut r) = self.resampler.take() {
+                        let tail = r.finish();
+                        if !tail.is_empty() {
+                            acc.samples.extend_from_slice(&tail);
+                        }
+                    }
+                    acc.samples.extend_from_slice(&chunk.samples);
+                } else {
+                    let needs_reset = self
+                        .resampler
+                        .as_ref()
+                        .is_none_or(|r| r.source() != chunk.format || r.target() != acc.format);
+                    if needs_reset {
+                        if let Some(mut old) = self.resampler.take() {
+                            let tail = old.finish();
+                            if !tail.is_empty() {
+                                acc.samples.extend_from_slice(&tail);
+                            }
+                        }
+                        self.resampler = Some(StreamResampler::new(chunk.format, acc.format));
+                    }
+                    if let Some(r) = &mut self.resampler {
+                        let converted = r.process(&chunk.samples);
+                        acc.samples.extend_from_slice(&converted);
+                    }
+                }
+                acc.timings.extend(chunk.timings);
+            }
             None => {
                 self.audio = Some(Audio::with_timings(
                     chunk.samples,
@@ -59,6 +91,26 @@ impl AudioSink for MemorySink {
                 ));
             }
         }
+    }
+
+    /// Consumes the sink and returns the accumulated [`Audio`] clip.
+    #[must_use]
+    pub fn into_audio(mut self) -> Audio {
+        self.flush_resampler();
+        self.audio
+            .unwrap_or_else(|| Audio::new(Vec::new(), AudioFormat::PCM_24KHZ_MONO))
+    }
+}
+
+#[async_trait]
+impl AudioSink for MemorySink {
+    async fn write(&mut self, chunk: AudioChunk) -> Result<()> {
+        self.push_chunk(chunk);
+        Ok(())
+    }
+
+    async fn finish(&mut self) -> Result<()> {
+        self.flush_resampler();
         Ok(())
     }
 }
@@ -91,16 +143,13 @@ impl SharedMemorySink {
 impl AudioSink for SharedMemorySink {
     async fn write(&mut self, chunk: AudioChunk) -> Result<()> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        match &mut guard.audio {
-            Some(acc) => acc.append_chunk(chunk),
-            None => {
-                guard.audio = Some(Audio::with_timings(
-                    chunk.samples,
-                    chunk.format,
-                    chunk.timings,
-                ));
-            }
-        }
+        guard.push_chunk(chunk);
+        Ok(())
+    }
+
+    async fn finish(&mut self) -> Result<()> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.flush_resampler();
         Ok(())
     }
 }
@@ -228,6 +277,7 @@ pub struct SpeakerSink {
     queue: Arc<Mutex<std::collections::VecDeque<f32>>>,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
     device_format: AudioFormat,
+    resampler: Option<StreamResampler>,
     handle: Option<std::thread::JoinHandle<Result<()>>>,
     finished: bool,
 }
@@ -326,6 +376,7 @@ impl SpeakerSink {
             queue,
             cancelled,
             device_format,
+            resampler: None,
             handle: Some(handle),
             finished: false,
         })
@@ -357,9 +408,31 @@ impl AudioSink for SpeakerSink {
         let Some(tx) = &self.tx else {
             return Ok(());
         };
-        let converted = Audio::new(chunk.samples, chunk.format).convert_format(self.device_format);
-        let f32s: Vec<f32> = converted
-            .samples
+        let mut samples_out = Vec::new();
+        if chunk.format == self.device_format {
+            if let Some(mut r) = self.resampler.take() {
+                samples_out.extend_from_slice(&r.finish());
+            }
+            samples_out.extend_from_slice(&chunk.samples);
+        } else {
+            let needs_reset = self
+                .resampler
+                .as_ref()
+                .is_none_or(|r| r.source() != chunk.format || r.target() != self.device_format);
+            if needs_reset {
+                if let Some(mut old) = self.resampler.take() {
+                    samples_out.extend_from_slice(&old.finish());
+                }
+                self.resampler = Some(StreamResampler::new(chunk.format, self.device_format));
+            }
+            if let Some(r) = &mut self.resampler {
+                samples_out.extend_from_slice(&r.process(&chunk.samples));
+            }
+        }
+        if samples_out.is_empty() {
+            return Ok(());
+        }
+        let f32s: Vec<f32> = samples_out
             .into_iter()
             .map(|s| f32::from(s) / 32768.0)
             .collect();
@@ -389,6 +462,14 @@ impl AudioSink for SpeakerSink {
     }
 
     async fn finish(&mut self) -> Result<()> {
+        if let (Some(tx), Some(mut r)) = (&self.tx, self.resampler.take()) {
+            let tail = r.finish();
+            if !tail.is_empty() {
+                let f32s: Vec<f32> = tail.into_iter().map(|s| f32::from(s) / 32768.0).collect();
+                let tx_clone = tx.clone();
+                let _ = tokio::task::spawn_blocking(move || tx_clone.send(f32s)).await;
+            }
+        }
         self.tx.take();
         if let Some(h) = self.handle.take() {
             tokio::task::spawn_blocking(move || h.join())
@@ -573,5 +654,39 @@ mod playback_tests {
             made < 10,
             "expected backpressure to cap ahead-of-playback requests (< 10), got {made}"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn memory_sink_resamples_mismatched_chunks_statefully() {
+        let target = AudioFormat::new(16_000, 1);
+        let src = AudioFormat::PCM_24KHZ_MONO;
+        let tone: Vec<i16> = (0..12_000)
+            .map(|i| {
+                let t = i as f64 / 24_000.0;
+                ((2.0 * std::f64::consts::PI * 440.0 * t).sin() * 20_000.0).round() as i16
+            })
+            .collect();
+        let expected_tail = Audio::new(tone.clone(), src).convert_format(target).samples;
+
+        let mut sink = MemorySink::new();
+        // Establish 16 kHz mono as the sink format, then stream 24 kHz chunks in 100-sample pieces.
+        sink.write(AudioChunk::new(vec![0; 16], target))
+            .await
+            .unwrap();
+        for piece in tone.chunks(100) {
+            sink.write(AudioChunk::new(piece.to_vec(), src))
+                .await
+                .unwrap();
+        }
+        sink.finish().await.unwrap();
+        let audio = sink.into_audio();
+        assert_eq!(audio.format, target);
+        assert_eq!(&audio.samples[..16], &[0; 16]);
+        assert_eq!(&audio.samples[16..], expected_tail.as_slice());
     }
 }

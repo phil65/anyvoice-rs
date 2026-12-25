@@ -4,6 +4,7 @@ use std::io::Cursor;
 use std::path::Path;
 use std::time::Duration;
 
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
@@ -501,29 +502,215 @@ fn convert_channels(samples: &[i16], from: u16, to: u16) -> Vec<i16> {
     }
 }
 
-fn resample_linear(samples: &[i16], channels: u16, from_rate: u32, to_rate: u32) -> Vec<i16> {
-    let ch = channels.max(1) as usize;
-    let in_frames = samples.len() / ch;
-    if in_frames == 0 || from_rate == 0 || to_rate == 0 {
-        return Vec::new();
-    }
-    let out_frames =
-        ((in_frames as u64 * u64::from(to_rate)) / u64::from(from_rate)).max(1) as usize;
-    let ratio = f64::from(from_rate) / f64::from(to_rate);
-    let mut out = Vec::with_capacity(out_frames * ch);
+/// Stateful streaming format converter (channel upmix/downmix + linear resampling) that preserves
+/// the previous chunk's last frame and exact fractional position across chunk boundaries.
+#[derive(Debug, Clone)]
+pub struct StreamResampler {
+    source: AudioFormat,
+    target: AudioFormat,
+    prev_frame: Vec<i16>,
+    in_frames: u64,
+    out_frames: u64,
+}
 
-    for i in 0..out_frames {
-        let pos = i as f64 * ratio;
-        let idx = (pos.floor() as usize).min(in_frames - 1);
-        let next = (idx + 1).min(in_frames - 1);
-        let frac = pos - idx as f64;
-        for c in 0..ch {
-            let a = f64::from(samples[idx * ch + c]);
-            let b = f64::from(samples[next * ch + c]);
-            let v = (a + (b - a) * frac).round().clamp(-32768.0, 32767.0) as i16;
-            out.push(v);
+impl StreamResampler {
+    /// Creates a new stateful converter from `source` to `target`.
+    #[must_use]
+    pub fn new(source: AudioFormat, target: AudioFormat) -> Self {
+        Self {
+            source,
+            target,
+            prev_frame: Vec::new(),
+            in_frames: 0,
+            out_frames: 0,
         }
     }
+
+    /// Returns the source format this converter was configured for.
+    #[must_use]
+    pub const fn source(&self) -> AudioFormat {
+        self.source
+    }
+
+    /// Returns the target format this converter outputs.
+    #[must_use]
+    pub const fn target(&self) -> AudioFormat {
+        self.target
+    }
+
+    /// Converts a chunk of interleaved `i16` samples in [`Self::source`] format into
+    /// [`Self::target`] format, interpolating seamlessly across chunk boundaries.
+    #[must_use]
+    pub fn process(&mut self, samples: &[i16]) -> Vec<i16> {
+        if samples.is_empty() {
+            return Vec::new();
+        }
+        if self.source == self.target {
+            return samples.to_vec();
+        }
+        let ch_samples = convert_channels(samples, self.source.channels, self.target.channels);
+        if self.source.sample_rate == self.target.sample_rate {
+            return ch_samples;
+        }
+        let ch = self.target.channels.max(1) as usize;
+        let chunk_frames = ch_samples.len() / ch;
+        if chunk_frames == 0 || self.source.sample_rate == 0 || self.target.sample_rate == 0 {
+            return Vec::new();
+        }
+
+        let in_start = self.in_frames;
+        let in_end = in_start + chunk_frames as u64;
+        let from_rate = u128::from(self.source.sample_rate);
+        let to_rate = u128::from(self.target.sample_rate);
+
+        let est_frames = ((chunk_frames as u128 * to_rate) / from_rate + 2) as usize;
+        let mut out = Vec::with_capacity(est_frames * ch);
+
+        loop {
+            let numer = u128::from(self.out_frames) * from_rate;
+            let idx = (numer / to_rate) as u64;
+            let rem = numer % to_rate;
+            if rem == 0 {
+                if idx >= in_end {
+                    break;
+                }
+                let frame_a = if idx < in_start {
+                    &self.prev_frame[..]
+                } else {
+                    let local = (idx - in_start) as usize;
+                    &ch_samples[local * ch..(local + 1) * ch]
+                };
+                out.extend_from_slice(frame_a);
+            } else {
+                if idx + 1 >= in_end {
+                    break;
+                }
+                let frac = rem as f64 / to_rate as f64;
+                let frame_a = if idx < in_start {
+                    &self.prev_frame[..]
+                } else {
+                    let local = (idx - in_start) as usize;
+                    &ch_samples[local * ch..(local + 1) * ch]
+                };
+                let local_b = (idx + 1 - in_start) as usize;
+                let frame_b = &ch_samples[local_b * ch..(local_b + 1) * ch];
+                for c in 0..ch {
+                    let a = f64::from(frame_a[c]);
+                    let b = f64::from(frame_b[c]);
+                    let v = (a + (b - a) * frac).round().clamp(-32768.0, 32767.0) as i16;
+                    out.push(v);
+                }
+            }
+            self.out_frames += 1;
+        }
+
+        let last_base = (chunk_frames - 1) * ch;
+        self.prev_frame.clear();
+        self.prev_frame
+            .extend_from_slice(&ch_samples[last_base..last_base + ch]);
+        self.in_frames = in_end;
+        out
+    }
+
+    /// Flushes any trailing interpolated frames at the end of the audio stream.
+    #[must_use]
+    pub fn finish(&mut self) -> Vec<i16> {
+        if self.in_frames == 0
+            || self.source.sample_rate == self.target.sample_rate
+            || self.source.sample_rate == 0
+            || self.target.sample_rate == 0
+            || self.prev_frame.is_empty()
+        {
+            return Vec::new();
+        }
+        let from_rate = u128::from(self.source.sample_rate);
+        let to_rate = u128::from(self.target.sample_rate);
+        let total_out_frames = ((u128::from(self.in_frames) * to_rate) / from_rate).max(1) as u64;
+        let mut out = Vec::new();
+        while self.out_frames < total_out_frames {
+            out.extend_from_slice(&self.prev_frame);
+            self.out_frames += 1;
+        }
+        out
+    }
+}
+
+/// Wraps an [`crate::types::AudioStream`] with a stateful [`StreamResampler`] targeting `target`,
+/// preserving sample continuity and duration across chunk boundaries.
+pub fn resample_stream(
+    stream: crate::types::AudioStream,
+    target: AudioFormat,
+) -> crate::types::AudioStream {
+    struct State {
+        stream: crate::types::AudioStream,
+        target: AudioFormat,
+        resampler: Option<StreamResampler>,
+        done: bool,
+    }
+
+    let state = State {
+        stream,
+        target,
+        resampler: None,
+        done: false,
+    };
+
+    Box::pin(futures::stream::unfold(state, |mut st| async move {
+        loop {
+            if st.done {
+                return None;
+            }
+            match st.stream.next().await {
+                Some(Ok(mut chunk)) => {
+                    if chunk.samples.is_empty() {
+                        chunk.format = st.target;
+                        return Some((Ok(chunk), st));
+                    }
+                    if chunk.format == st.target {
+                        st.resampler = None;
+                        return Some((Ok(chunk), st));
+                    }
+                    let resampler = match &mut st.resampler {
+                        Some(r) if r.source() == chunk.format => r,
+                        slot => slot.insert(StreamResampler::new(chunk.format, st.target)),
+                    };
+                    let samples = resampler.process(&chunk.samples);
+                    if samples.is_empty() && chunk.timings.is_empty() {
+                        continue;
+                    }
+                    let out = AudioChunk {
+                        samples,
+                        format: st.target,
+                        timings: chunk.timings,
+                    };
+                    return Some((Ok(out), st));
+                }
+                Some(Err(e)) => {
+                    st.done = true;
+                    return Some((Err(e), st));
+                }
+                None => {
+                    st.done = true;
+                    if let Some(mut r) = st.resampler.take() {
+                        let tail = r.finish();
+                        if !tail.is_empty() {
+                            return Some((Ok(AudioChunk::new(tail, st.target)), st));
+                        }
+                    }
+                    return None;
+                }
+            }
+        }
+    }))
+}
+
+fn resample_linear(samples: &[i16], channels: u16, from_rate: u32, to_rate: u32) -> Vec<i16> {
+    let mut resampler = StreamResampler::new(
+        AudioFormat::new(from_rate, channels),
+        AudioFormat::new(to_rate, channels),
+    );
+    let mut out = resampler.process(samples);
+    out.extend_from_slice(&resampler.finish());
     out
 }
 
@@ -590,5 +777,53 @@ mod tests {
         let last = timings.last().unwrap();
         assert!(last.offset_ms + last.duration_ms <= 2000);
         assert!(last.offset_ms + last.duration_ms >= 1990);
+    }
+
+    #[tokio::test]
+    async fn stream_resampler_matches_oneshot_bit_for_bit_across_small_chunks() {
+        // 1 second of a 440 Hz sine wave at 24 kHz mono.
+        let tone: Vec<i16> = (0..24_000)
+            .map(|i| {
+                let t = i as f64 / 24_000.0;
+                ((2.0 * std::f64::consts::PI * 440.0 * t).sin() * 20_000.0).round() as i16
+            })
+            .collect();
+        let src = AudioFormat::PCM_24KHZ_MONO;
+        let full = Audio::new(tone.clone(), src);
+
+        for target in [
+            AudioFormat::new(16_000, 1),
+            AudioFormat::new(44_100, 2),
+            AudioFormat::new(48_000, 2),
+            AudioFormat::new(11_025, 1),
+        ] {
+            let expected = full.convert_format(target);
+
+            // Stream in 100-sample (200-byte) chunks — where stateless resampling lost ~1% duration
+            // and introduced discontinuities at every chunk boundary.
+            let chunks: Vec<Result<AudioChunk>> = tone
+                .chunks(100)
+                .map(|c| Ok(AudioChunk::new(c.to_vec(), src)))
+                .collect();
+            let raw_stream: crate::types::AudioStream = Box::pin(futures::stream::iter(chunks));
+            let mut resampled = resample_stream(raw_stream, target);
+
+            let mut actual = Vec::new();
+            while let Some(item) = resampled.next().await {
+                let chunk = item.unwrap();
+                assert_eq!(chunk.format, target);
+                actual.extend_from_slice(&chunk.samples);
+            }
+
+            assert_eq!(
+                actual.len(),
+                expected.samples.len(),
+                "length mismatch for target {target:?}"
+            );
+            assert_eq!(
+                actual, expected.samples,
+                "sample mismatch for target {target:?}"
+            );
+        }
     }
 }

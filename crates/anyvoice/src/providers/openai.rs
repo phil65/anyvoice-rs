@@ -476,15 +476,9 @@ fn parse_sse_data_line(json_str: &str, provider: &'static str) -> Result<ParsedS
 fn make_chunk(
     samples: Vec<i16>,
     source_format: AudioFormat,
-    target_format: Option<AudioFormat>,
     timings: Vec<WordTiming>,
 ) -> AudioChunk {
-    let mut chunk = if let Some(fmt) = target_format {
-        let converted = Audio::new(samples, source_format).convert_format(fmt);
-        AudioChunk::new(converted.samples, converted.format)
-    } else {
-        AudioChunk::new(samples, source_format)
-    };
+    let mut chunk = AudioChunk::new(samples, source_format);
     chunk.timings = timings;
     chunk
 }
@@ -493,13 +487,11 @@ fn make_chunk(
 fn trailing_timings_chunk(
     pending: &mut Vec<WordTiming>,
     source_format: AudioFormat,
-    target_format: Option<AudioFormat>,
 ) -> Option<AudioChunk> {
     if pending.is_empty() {
         return None;
     }
-    let format = target_format.unwrap_or(source_format);
-    let mut chunk = AudioChunk::new(Vec::new(), format);
+    let mut chunk = AudioChunk::new(Vec::new(), source_format);
     chunk.timings = std::mem::take(pending);
     Some(chunk)
 }
@@ -611,7 +603,6 @@ impl TtsProvider for OpenAiProvider {
             emitted_audio: bool,
             done: bool,
             source_format: AudioFormat,
-            target: Option<AudioFormat>,
             provider_id: &'static str,
         }
 
@@ -623,7 +614,6 @@ impl TtsProvider for OpenAiProvider {
             emitted_audio: false,
             done: false,
             source_format,
-            target: target_format,
             provider_id,
         };
 
@@ -648,7 +638,7 @@ impl TtsProvider for OpenAiProvider {
                             }
                             st.emitted_audio = true;
                             let timings = std::mem::take(&mut st.pending_timings);
-                            let chunk = make_chunk(samples, st.source_format, st.target, timings);
+                            let chunk = make_chunk(samples, st.source_format, timings);
                             return Some((Ok(chunk), st));
                         }
                         Ok(ParsedSse::Timings(t)) => st.pending_timings.extend(t),
@@ -663,11 +653,9 @@ impl TtsProvider for OpenAiProvider {
                                     st,
                                 ));
                             }
-                            if let Some(chunk) = trailing_timings_chunk(
-                                &mut st.pending_timings,
-                                st.source_format,
-                                st.target,
-                            ) {
+                            if let Some(chunk) =
+                                trailing_timings_chunk(&mut st.pending_timings, st.source_format)
+                            {
                                 return Some((Ok(chunk), st));
                             }
                             return None;
@@ -703,12 +691,8 @@ impl TtsProvider for OpenAiProvider {
                                             st.done = true;
                                             st.emitted_audio = true;
                                             let timings = std::mem::take(&mut st.pending_timings);
-                                            let chunk = make_chunk(
-                                                samples,
-                                                st.source_format,
-                                                st.target,
-                                                timings,
-                                            );
+                                            let chunk =
+                                                make_chunk(samples, st.source_format, timings);
                                             return Some((Ok(chunk), st));
                                         }
                                     }
@@ -731,11 +715,9 @@ impl TtsProvider for OpenAiProvider {
                                 st,
                             ));
                         }
-                        if let Some(chunk) = trailing_timings_chunk(
-                            &mut st.pending_timings,
-                            st.source_format,
-                            st.target,
-                        ) {
+                        if let Some(chunk) =
+                            trailing_timings_chunk(&mut st.pending_timings, st.source_format)
+                        {
                             return Some((Ok(chunk), st));
                         }
                         return None;
@@ -743,7 +725,11 @@ impl TtsProvider for OpenAiProvider {
                 }
             }
         });
-        Ok(Box::pin(out))
+        let stream: AudioStream = Box::pin(out);
+        Ok(match target_format {
+            Some(target) => crate::audio::resample_stream(stream, target),
+            None => stream,
+        })
     }
 
     async fn list_voices(&self) -> Result<Vec<VoiceInfo>> {
@@ -784,12 +770,12 @@ mod tests {
             duration_ms: 200,
             estimated: false,
         }];
-        let chunk = trailing_timings_chunk(&mut pending, AudioFormat::PCM_24KHZ_MONO, None)
+        let chunk = trailing_timings_chunk(&mut pending, AudioFormat::PCM_24KHZ_MONO)
             .expect("a chunk for the pending timings");
         assert!(chunk.samples.is_empty());
         assert_eq!(chunk.timings.len(), 1);
         assert!(pending.is_empty());
-        assert!(trailing_timings_chunk(&mut pending, AudioFormat::PCM_24KHZ_MONO, None).is_none());
+        assert!(trailing_timings_chunk(&mut pending, AudioFormat::PCM_24KHZ_MONO).is_none());
     }
 
     #[test]

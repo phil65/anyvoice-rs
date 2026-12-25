@@ -225,20 +225,6 @@ pub(crate) fn pcm_delta_to_samples(
     crate::audio::le_bytes_to_i16(&combined)
 }
 
-#[cfg(any(feature = "deepgram", feature = "elevenlabs", feature = "openai"))]
-fn make_pcm_chunk(
-    samples: Vec<i16>,
-    source_format: crate::audio::AudioFormat,
-    target_format: Option<crate::audio::AudioFormat>,
-) -> crate::audio::AudioChunk {
-    if let Some(fmt) = target_format {
-        let converted = crate::audio::Audio::new(samples, source_format).convert_format(fmt);
-        crate::audio::AudioChunk::new(converted.samples, converted.format)
-    } else {
-        crate::audio::AudioChunk::new(samples, source_format)
-    }
-}
-
 /// Converts a raw-PCM HTTP 200 response into an [`AudioStream`], rejecting JSON/text error
 /// payloads and empty bodies and transparently decoding WAV/MP3 containers when servers ignore
 /// PCM format requests.
@@ -291,7 +277,6 @@ pub(crate) async fn pcm_response_to_stream(
         ct: Option<String>,
         provider: &'static str,
         source_format: crate::audio::AudioFormat,
-        target: Option<crate::audio::AudioFormat>,
     }
 
     let state = State {
@@ -307,7 +292,6 @@ pub(crate) async fn pcm_response_to_stream(
         ct,
         provider,
         source_format,
-        target: target_format,
     };
 
     let out = futures::stream::unfold(state, |mut st| async move {
@@ -335,10 +319,7 @@ pub(crate) async fn pcm_response_to_stream(
                                     st.source_format,
                                 );
                                 return match decoded {
-                                    Ok(mut audio) => {
-                                        if let Some(target) = st.target {
-                                            audio = audio.convert_format(target);
-                                        }
+                                    Ok(audio) => {
                                         let chunk = crate::audio::AudioChunk::new(
                                             audio.samples,
                                             audio.format,
@@ -370,10 +351,7 @@ pub(crate) async fn pcm_response_to_stream(
                             st.source_format,
                         );
                         return match decoded {
-                            Ok(mut audio) => {
-                                if let Some(target) = st.target {
-                                    audio = audio.convert_format(target);
-                                }
+                            Ok(audio) => {
                                 let chunk =
                                     crate::audio::AudioChunk::new(audio.samples, audio.format);
                                 Some((Ok(chunk), st))
@@ -388,7 +366,7 @@ pub(crate) async fn pcm_response_to_stream(
                     let emitted = !samples.is_empty();
                     st.phase = Phase::RawPcm { carry, emitted };
                     if emitted {
-                        let chunk = make_pcm_chunk(samples, st.source_format, st.target);
+                        let chunk = crate::audio::AudioChunk::new(samples, st.source_format);
                         return Some((Ok(chunk), st));
                     }
                 }
@@ -399,7 +377,7 @@ pub(crate) async fn pcm_response_to_stream(
                             continue;
                         }
                         *emitted = true;
-                        let chunk = make_pcm_chunk(samples, st.source_format, st.target);
+                        let chunk = crate::audio::AudioChunk::new(samples, st.source_format);
                         return Some((Ok(chunk), st));
                     }
                     Some(Err(e)) => {
@@ -425,7 +403,12 @@ pub(crate) async fn pcm_response_to_stream(
         }
     });
 
-    Ok(Box::pin(out))
+    // Raw PCM comes in chunks: one resampler for the whole stream, so that nothing clicks where they meet.
+    let stream: crate::types::AudioStream = Box::pin(out);
+    Ok(match target_format {
+        Some(target) => crate::audio::resample_stream(stream, target),
+        None => stream,
+    })
 }
 
 /// Whether `base_url` (if any) is on the server of the provider's own API, the only one that may
