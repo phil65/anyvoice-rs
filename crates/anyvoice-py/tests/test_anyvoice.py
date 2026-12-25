@@ -230,6 +230,22 @@ async def test_callback_exception_stays_the_same_when_raised_again(pcm_server: s
                 await stream.feed(TWO_SENTENCES[0])
 
 
+async def test_timeout_in_feed_loses_no_sentence(pcm_server: str) -> None:
+    async def slow_sink(audio: Audio) -> None:
+        chunks.append(audio)
+        await asyncio.wait_for(may_go_on.wait(), 5)
+
+    chunks: list[Audio] = []
+    may_go_on = asyncio.Event()
+    tts = VoiceClient.openai(base_url=pcm_server, api_key="test")
+    async with tts.stream(sink=slow_sink, prefetch=1, min_sentence_chars=3) as stream:
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(stream.feed("One. Two. Three. Four. Five. "), 0.2)
+        may_go_on.set()
+        await stream.feed("Six. ")
+    assert sum(c.duration_ms for c in chunks) == 600
+
+
 def test_stream_validation() -> None:
     edge = VoiceClient.edge()
     stream = edge.stream(sink="memory", mode="async_queue", volume=1.1, pitch=5.0)

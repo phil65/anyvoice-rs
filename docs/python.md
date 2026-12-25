@@ -63,6 +63,9 @@ async with VoiceClient.edge().stream(sink=send) as speech:
         await speech.feed(token)
 ```
 
+`feed` waits while enough sentences are on their way. If a timeout ends it, the stream goes on: the next `feed`
+or the end of the block starts with the sentences that were still waiting, so don't feed the same text again.
+
 The [options](providers.md#options) of `synthesize` work here, too. `await speech.cancel()` stops at once, and so
 does an exception in the block.
 

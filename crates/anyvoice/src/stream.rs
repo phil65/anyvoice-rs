@@ -4,6 +4,7 @@
 //! sentences concurrently (up to `prefetch` in-flight tasks) while delivering audio chunks
 //! to the [`AudioSink`] strictly in sentence order — eliminating inter-sentence silence gaps.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -83,6 +84,8 @@ pub struct SpeechStream<P: TtsProvider + 'static> {
     provider: Arc<P>,
     template: SynthesisRequest,
     splitter: SentenceSplitter,
+    /// Complete sentences that are not yet scheduled for synthesis.
+    waiting: VecDeque<String>,
     mode: StreamMode,
     detached: bool,
     cancelled: Arc<AtomicBool>,
@@ -167,6 +170,7 @@ impl<P: TtsProvider + 'static> SpeechStream<P> {
             provider,
             template: opts.template,
             splitter: SentenceSplitter::new(opts.min_sentence_chars),
+            waiting: VecDeque::new(),
             mode: opts.mode,
             detached: false,
             cancelled,
@@ -177,15 +181,15 @@ impl<P: TtsProvider + 'static> SpeechStream<P> {
 
     /// Feeds an arbitrary text chunk (e.g. an LLM token) into the sentence splitter and schedules
     /// any completed sentences for synthesis.
+    ///
+    /// If the future is dropped before it completes (a timeout, for example), no text is lost: the
+    /// next `feed()` or `finish()` starts with the sentences that were still waiting.
     pub async fn feed(&mut self, text: &str) -> Result<()> {
         if self.cancelled.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
-        let sentences = self.splitter.push(text);
-        for sentence in sentences {
-            self.enqueue_sentence(sentence).await?;
-        }
-        Ok(())
+        self.waiting.extend(self.splitter.push(text));
+        self.enqueue_waiting().await
     }
 
     /// Flushes any buffered partial sentence and closes text input.
@@ -198,9 +202,8 @@ impl<P: TtsProvider + 'static> SpeechStream<P> {
         if self.cancelled.load(Ordering::Relaxed) {
             return Ok(());
         }
-        if let Some(rest) = self.splitter.flush() {
-            self.enqueue_sentence(rest).await?;
-        }
+        self.waiting.extend(self.splitter.flush());
+        self.enqueue_waiting().await?;
         self.sentence_tx.take();
         if self.mode == StreamMode::AsyncQueue {
             self.detached = true;
@@ -247,13 +250,26 @@ impl<P: TtsProvider + 'static> SpeechStream<P> {
         self.cancelled.store(true, Ordering::Relaxed);
         self.detached = false;
         self.splitter.clear();
+        self.waiting.clear();
         self.sentence_tx.take();
         if let Some(handle) = self.sink_task.take() {
             handle.abort();
         }
     }
 
-    async fn enqueue_sentence(&mut self, sentence: String) -> Result<()> {
+    /// Schedules the waiting sentences. Each one leaves `waiting` only when it is handed over, so
+    /// that dropping the future loses none.
+    async fn enqueue_waiting(&mut self) -> Result<()> {
+        while !self.waiting.is_empty() {
+            if let Err(e) = self.enqueue_next().await {
+                self.waiting.clear(); // the stream has ended
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    async fn enqueue_next(&mut self) -> Result<()> {
         let Some(tx) = self.sentence_tx.clone() else {
             if !self.cancelled.load(Ordering::Relaxed) {
                 self.wait_closed().await?;
@@ -269,21 +285,20 @@ impl<P: TtsProvider + 'static> SpeechStream<P> {
         };
 
         // Backpressure happens here once `prefetch` sentences are already queued/running.
-        if tx
-            .send(QueuedSentence {
-                chunks: chunk_rx,
-                done: done_tx,
-            })
-            .await
-            .is_err()
-        {
-            drop(tx);
+        let Ok(place) = tx.reserve().await else {
             self.sentence_tx.take();
             if !self.cancelled.load(Ordering::Relaxed) {
                 self.wait_closed().await?;
             }
             return Err(Error::Cancelled);
-        }
+        };
+        let Some(sentence) = self.waiting.pop_front() else {
+            return Ok(());
+        };
+        place.send(QueuedSentence {
+            chunks: chunk_rx,
+            done: done_tx,
+        });
         drop(tx);
 
         let provider = Arc::clone(&self.provider);
@@ -649,6 +664,52 @@ mod tests {
         stream2.cancel();
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         assert!(dropped2.load(Ordering::SeqCst));
+    }
+
+    /// Answers after 20 ms and notes the texts in the order of the requests.
+    struct RecordingProvider(Arc<Mutex<Vec<String>>>);
+
+    #[async_trait]
+    impl TtsProvider for RecordingProvider {
+        fn id(&self) -> &'static str {
+            "recording"
+        }
+
+        async fn synthesize(&self, req: &SynthesisRequest) -> Result<Audio> {
+            self.0.lock().unwrap().push(req.text.trim().to_string());
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            Ok(Audio::new(vec![1; 4], AudioFormat::PCM_24KHZ_MONO))
+        }
+
+        async fn list_voices(&self) -> Result<Vec<VoiceInfo>> {
+            Ok(vec![])
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_feed_loses_no_sentence() {
+        for mode in [StreamMode::SyncRun, StreamMode::SyncSentence] {
+            let texts = Arc::new(Mutex::new(Vec::new()));
+            let mut stream = SpeechStream::new(
+                Arc::new(RecordingProvider(Arc::clone(&texts))),
+                SharedMemorySink::new(),
+                SpeechStreamOptions {
+                    min_sentence_chars: 3,
+                    prefetch: 1,
+                    mode,
+                    ..Default::default()
+                },
+            );
+            let limit = std::time::Duration::from_millis(10);
+            let feed = stream.feed("One. Two. Three. Four. Five. ");
+            assert!(tokio::time::timeout(limit, feed).await.is_err());
+            stream.feed("Six. ").await.unwrap();
+            stream.finish().await.unwrap();
+            let expected = ["One.", "Two.", "Three.", "Four.", "Five.", "Six."];
+            let mut texts = texts.lock().unwrap().clone();
+            texts.sort_by_key(|text| expected.iter().position(|e| e == text));
+            assert_eq!(texts, expected, "{mode:?}");
+        }
     }
 
     struct StalledProvider {
