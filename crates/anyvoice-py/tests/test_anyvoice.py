@@ -1,3 +1,4 @@
+import ast
 import asyncio
 import contextvars
 import gc
@@ -12,6 +13,7 @@ from threading import Thread
 
 import pytest
 
+import anyvoice_rs
 from anyvoice_rs import Audio, SpeechStream, VoiceClient, _libasound, split_sentences
 
 
@@ -127,6 +129,31 @@ def pcm_server() -> Iterator[str]:
         Thread(target=httpd.serve_forever, daemon=True).start()
         yield f"http://127.0.0.1:{httpd.server_port}/v1"
         httpd.shutdown()
+
+
+async def test_stubs_declare_the_futures_that_the_methods_return(pcm_server: str) -> None:
+    stub = Path(anyvoice_rs.__file__).with_name("__init__.pyi").read_text(encoding="utf-8")
+    returns = {
+        node.name: ast.unparse(node.returns)
+        for node in ast.walk(ast.parse(stub))
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.returns
+    }
+    tts = VoiceClient.openai(base_url=pcm_server, api_key="test")
+    stream = tts.stream(sink="memory")
+    for method, args in [
+        (tts.synthesize, ("hello",)),
+        (tts.list_voices, ()),
+        (stream.__aenter__, ()),
+        (stream.feed, ("hello",)),
+        (stream.finish, ()),
+        (stream.wait_closed, ()),
+        (stream.__aexit__, ()),
+        (stream.cancel, ()),
+    ]:
+        result = method(*args)
+        assert asyncio.isfuture(result), method.__name__
+        assert returns[method.__name__].startswith("Future["), method.__name__
+        await result
 
 
 TWO_SENTENCES = ("The first sentence of this test. ", "And here comes the second one!")

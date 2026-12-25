@@ -8,6 +8,10 @@ CPython 3.14 or newer. The module is `anyvoice_rs`.
 
 --8<-- "README.md:python"
 
+Everything with `await` below starts at once and returns an `asyncio.Future`. For several at once, use
+`asyncio.gather(tts.synthesize("a"), tts.synthesize("b"))`; `asyncio.create_task()` and `TaskGroup.create_task()`
+take only coroutines, so they need an `async def` around the call.
+
 ## Client
 
 `VoiceClient.edge(voice=None)`, or `openai()`, `openrouter()`, `elevenlabs()`, `gemini()`, `cartesia()`,
