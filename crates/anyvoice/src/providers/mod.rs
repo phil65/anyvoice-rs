@@ -165,6 +165,15 @@ fn detect_container_magic(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// The error for a stream of events that ends without the event that marks the end of the audio.
+#[cfg(any(feature = "cartesia", feature = "openai"))]
+pub(crate) fn incomplete_stream(provider: &'static str) -> crate::Error {
+    crate::Error::Provider {
+        provider,
+        message: "the connection was closed before the end of the audio".into(),
+    }
+}
+
 /// Validates and decodes an HTTP 200 audio payload that is expected to be raw PCM, while handling
 /// non-audio error payloads (`application/json`, `text/*`), WAV/MP3 containers, and empty bodies.
 #[cfg(any(

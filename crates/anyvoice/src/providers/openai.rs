@@ -440,8 +440,12 @@ fn extract_sse_error_message(error: Option<Value>) -> String {
 
 fn parse_sse_data_line(json_str: &str, provider: &'static str) -> Result<ParsedSse> {
     let trimmed = json_str.trim();
-    if trimmed.is_empty() || trimmed == "[DONE]" {
+    if trimmed.is_empty() {
         return Ok(ParsedSse::Ignore);
+    }
+    // How some compatible servers mark the end
+    if trimmed == "[DONE]" {
+        return Ok(ParsedSse::Done { media_type: None });
     }
     let invalid = |e: serde_json::Error| Error::Provider {
         provider,
@@ -554,6 +558,7 @@ impl TtsProvider for OpenAiProvider {
             let mut pcm_bytes = Vec::new();
             let mut timings = Vec::new();
             let mut done_format = None;
+            let mut done = false;
 
             for line in text.lines() {
                 if let Some(payload) = line.strip_prefix("data:") {
@@ -562,6 +567,7 @@ impl TtsProvider for OpenAiProvider {
                         ParsedSse::Timings(t) => timings.extend(t),
                         ParsedSse::Done { media_type } => {
                             done_format = media_type.as_deref().and_then(parse_pcm_media_type);
+                            done = true;
                             break;
                         }
                         ParsedSse::Ignore => {}
@@ -569,6 +575,9 @@ impl TtsProvider for OpenAiProvider {
                 }
             }
 
+            if !done {
+                return Err(super::incomplete_stream(self.provider_id));
+            }
             let format = done_format
                 .or(header_format)
                 .unwrap_or(AudioFormat::PCM_24KHZ_MONO);
@@ -702,53 +711,11 @@ impl TtsProvider for OpenAiProvider {
                         st.done = true;
                         return Some((Err(Error::Http(e)), st));
                     }
+                    // The last line may come without a line break
+                    None if !st.line_buf.is_empty() => st.line_buf.push(b'\n'),
                     None => {
-                        if !st.line_buf.is_empty() {
-                            let raw_line = std::mem::take(&mut st.line_buf);
-                            let line_str = String::from_utf8_lossy(&raw_line);
-                            let line = line_str.trim_end_matches(['\r', '\n']);
-                            if let Some(payload) = line.strip_prefix("data:") {
-                                match parse_sse_data_line(payload, st.provider_id) {
-                                    Ok(ParsedSse::Audio(bytes)) => {
-                                        let samples = pcm_delta_to_samples(
-                                            &bytes,
-                                            &mut st.pcm_carry,
-                                            st.source_format,
-                                        );
-                                        if !samples.is_empty() {
-                                            st.done = true;
-                                            st.emitted_audio = true;
-                                            let timings = std::mem::take(&mut st.pending_timings);
-                                            let chunk =
-                                                make_chunk(samples, st.source_format, timings);
-                                            return Some((Ok(chunk), st));
-                                        }
-                                    }
-                                    Err(e) => {
-                                        st.done = true;
-                                        return Some((Err(e), st));
-                                    }
-                                    Ok(ParsedSse::Timings(t)) => st.pending_timings.extend(t),
-                                    _ => {}
-                                }
-                            }
-                        }
                         st.done = true;
-                        if !st.emitted_audio {
-                            return Some((
-                                Err(Error::Provider {
-                                    provider: st.provider_id,
-                                    message: "empty audio response".into(),
-                                }),
-                                st,
-                            ));
-                        }
-                        if let Some(chunk) =
-                            trailing_timings_chunk(&mut st.pending_timings, st.source_format)
-                        {
-                            return Some((Ok(chunk), st));
-                        }
-                        return None;
+                        return Some((Err(super::incomplete_stream(st.provider_id)), st));
                     }
                 }
             }
@@ -883,7 +850,7 @@ mod tests {
         );
         assert_eq!(
             parse_sse_data_line("[DONE]", "openrouter").unwrap(),
-            ParsedSse::Ignore
+            ParsedSse::Done { media_type: None }
         );
         assert_eq!(
             parse_sse_data_line("   ", "openrouter").unwrap(),
@@ -1217,5 +1184,52 @@ mod tests {
             matches!(err2, Error::Http(ref e) if e.is_timeout()),
             "got {err2:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_stream_without_its_last_event_is_an_error() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for (idx, stream) in listener.incoming().take(4).enumerate() {
+                let mut s = stream.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let b64 = BASE64.encode([1u8, 0, 2, 0]);
+                let audio =
+                    format!("data: {{\"type\":\"speech.audio.delta\",\"audio\":\"{b64}\"}}\n\n");
+                // The last line has no line break
+                let done = if idx < 2 {
+                    ""
+                } else {
+                    "data: {\"type\":\"speech.audio.done\"}"
+                };
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                let _ = s.write_all(format!("{head}{audio}{done}").as_bytes());
+            }
+        });
+
+        let provider = OpenAiProvider::new("key")
+            .with_sse(true)
+            .with_base_url(format!("http://{addr}"));
+        let request = SynthesisRequest::new("hello");
+        for complete in [false, true] {
+            let whole = provider.synthesize(&request).await;
+            assert_eq!(whole.is_ok(), complete, "{whole:?}");
+
+            let mut stream = provider.synthesize_stream(&request).await.unwrap();
+            assert_eq!(stream.next().await.unwrap().unwrap().samples, [1, 2]);
+            match stream.next().await {
+                None => assert!(complete),
+                Some(end) => {
+                    let error = end.unwrap_err().to_string();
+                    assert!(!complete && error.contains("before the end"), "{error}");
+                    assert!(stream.next().await.is_none());
+                }
+            }
+        }
     }
 }
