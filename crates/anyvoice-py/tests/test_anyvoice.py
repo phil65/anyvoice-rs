@@ -12,7 +12,7 @@ from threading import Thread
 
 import pytest
 
-from anyvoice_rs import Audio, SpeechStream, VoiceClient, split_sentences
+from anyvoice_rs import Audio, SpeechStream, VoiceClient, _libasound, split_sentences
 
 
 def test_split_sentences() -> None:
@@ -24,6 +24,26 @@ def test_split_sentences() -> None:
         "Dr. Smith shipped v0.5.1 today!",
         "Visit https://example.com for 3.14 mm parts.",
     ]
+
+
+@pytest.mark.parametrize("has_system_alsa", [True, False])
+@pytest.mark.parametrize("has_copy", [True, False])
+def test_own_libasound_is_only_a_fallback(
+    has_system_alsa: bool, has_copy: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def import_module(name: str) -> None:
+        if not has_system_alsa:
+            raise ImportError("libasound.so.2: cannot open shared object file")
+
+    copy = tmp_path / "libasound.so.2"
+    if has_copy:
+        copy.touch()
+    loaded: list[str] = []
+    monkeypatch.setattr(_libasound, "_COPY", copy)
+    monkeypatch.setattr(_libasound, "import_module", import_module)
+    monkeypatch.setattr("ctypes.CDLL", loaded.append)
+    _libasound.ensure_loadable()
+    assert loaded == ([str(copy)] if has_copy and not has_system_alsa else [])
 
 
 def test_client_construction(tmp_path: Path) -> None:

@@ -66,6 +66,9 @@ async with VoiceClient.edge().stream(sink=send) as speech:
 `feed` waits while enough sentences are on their way. If a timeout ends it, the stream goes on: the next `feed`
 or the end of the block starts with the sentences that were still waiting, so don't feed the same text again.
 
+On Linux, `"speaker"` plays through the ALSA library of the system. If a desktop has no sound that way, the ALSA
+plugin of its sound server is missing (Debian and Ubuntu: `pipewire-alsa`, or `libasound2-plugins` for PulseAudio).
+
 The [options](providers.md#options) of `synthesize` work here, too. `await speech.cancel()` stops at once, and so
 does an exception in the block.
 
