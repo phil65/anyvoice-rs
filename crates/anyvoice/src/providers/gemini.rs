@@ -298,10 +298,19 @@ impl TtsProvider for GeminiProvider {
         struct Resp {
             #[serde(default)]
             candidates: Vec<Candidate>,
+            #[serde(rename = "promptFeedback")]
+            prompt_feedback: Option<PromptFeedback>,
+        }
+        #[derive(Deserialize)]
+        struct PromptFeedback {
+            #[serde(rename = "blockReason")]
+            block_reason: Option<String>,
         }
         #[derive(Deserialize)]
         struct Candidate {
             content: Option<RespContent>,
+            #[serde(rename = "finishReason")]
+            finish_reason: Option<String>,
         }
         #[derive(Deserialize)]
         struct RespContent {
@@ -321,16 +330,35 @@ impl TtsProvider for GeminiProvider {
         }
 
         let parsed: Resp = resp.json().await?;
-        let inline = parsed
-            .candidates
+        let failed = |message: String| Error::Provider {
+            provider: "gemini",
+            message,
+        };
+        let candidate = parsed.candidates.into_iter().next();
+        // With any other reason, the audio is missing or ends before the text does
+        match candidate.as_ref().and_then(|c| c.finish_reason.as_deref()) {
+            None | Some("STOP") => {}
+            Some(reason @ "MAX_TOKENS") => {
+                return Err(failed(format!(
+                    "the audio reached the length limit of the model before the end of the text \
+                     (finishReason {reason}); split the text"
+                )));
+            }
+            Some(reason) => {
+                return Err(failed(format!("no complete audio: finishReason {reason}")));
+            }
+        }
+        if let Some(reason) = parsed.prompt_feedback.and_then(|f| f.block_reason) {
+            return Err(failed(format!(
+                "the text was refused: blockReason {reason}"
+            )));
+        }
+        let inline = candidate
+            .and_then(|c| c.content)
             .into_iter()
-            .filter_map(|c| c.content)
             .flat_map(|c| c.parts)
             .find_map(|p| p.inline_data)
-            .ok_or_else(|| Error::Provider {
-                provider: "gemini",
-                message: "Gemini response contained no inlineData audio part".into(),
-            })?;
+            .ok_or_else(|| failed("the response contained no inlineData audio part".into()))?;
 
         let raw = BASE64
             .decode(inline.data.trim())
@@ -473,6 +501,31 @@ mod tests {
             assert_eq!(sent["contents"][0]["parts"][0], part, "{model:?}");
             let speech = &sent["generationConfig"]["speechConfig"];
             assert_eq!(speech["voiceConfig"], voice, "{model:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_audio_is_an_error_that_names_the_reason() {
+        let mut cut_off = audio_response("audio/L16;rate=24000", &[1; 480]);
+        cut_off["candidates"][0]["finishReason"] = "MAX_TOKENS".into();
+        for (response, reason) in [
+            (cut_off, "MAX_TOKENS"),
+            (
+                serde_json::json!({"candidates": [{"finishReason": "PROHIBITED_CONTENT"}]}),
+                "PROHIBITED_CONTENT",
+            ),
+            (
+                serde_json::json!({"promptFeedback": {"blockReason": "SAFETY"}}),
+                "SAFETY",
+            ),
+        ] {
+            let (url, _server) = answer_once(response);
+            let provider = GeminiProvider::new("key").with_base_url(url);
+            let error = provider
+                .synthesize(&SynthesisRequest::new("a long text"))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(reason), "{error}");
         }
     }
 
