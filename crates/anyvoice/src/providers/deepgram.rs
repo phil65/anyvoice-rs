@@ -3,13 +3,14 @@
 //! Streams raw 24 kHz 16-bit signed little-endian PCM (`encoding=linear16&container=none`)
 //! directly over HTTP with low time-to-first-byte.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
-use futures::StreamExt;
 use reqwest::Client;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
 
-use crate::audio::{Audio, AudioChunk, AudioFormat, estimate_word_timings, le_bytes_to_i16};
+use crate::audio::{Audio, AudioFormat, estimate_word_timings};
 use crate::error::{Error, Result};
 use crate::types::{AudioStream, Gender, SynthesisRequest, TtsProvider, VoiceInfo};
 
@@ -71,11 +72,18 @@ impl DeepgramProvider {
     #[must_use]
     pub fn new(api_key: impl Into<String>) -> Self {
         Self {
-            client: Client::new(),
+            client: super::default_http_client(),
             api_key: SecretString::from(api_key.into()),
             base_url: DEFAULT_BASE_URL.to_string(),
             default_voice: DEFAULT_VOICE.to_string(),
         }
+    }
+
+    /// Sets custom connect and per-read timeouts for HTTP requests.
+    #[must_use]
+    pub fn with_timeouts(mut self, connect_timeout: Duration, read_timeout: Duration) -> Self {
+        self.client = super::build_http_client(connect_timeout, read_timeout);
+        self
     }
 
     /// Creates a provider reading `DEEPGRAM_API_KEY` from the environment.
@@ -178,8 +186,14 @@ impl TtsProvider for DeepgramProvider {
 
     async fn synthesize(&self, req: &SynthesisRequest) -> Result<Audio> {
         let resp = self.send_request(req).await?;
+        let ct = super::content_type_essence(&resp);
         let bytes = resp.bytes().await?;
-        let mut audio = Audio::from_pcm_le(&bytes, AudioFormat::PCM_24KHZ_MONO);
+        let mut audio = super::decode_pcm_or_container(
+            "deepgram",
+            ct.as_deref(),
+            &bytes,
+            AudioFormat::PCM_24KHZ_MONO,
+        )?;
         audio.timings = estimate_word_timings(&req.text, audio.duration_ms());
         if let Some(target) = req.format {
             audio = audio.convert_format(target);
@@ -189,48 +203,8 @@ impl TtsProvider for DeepgramProvider {
 
     async fn synthesize_stream(&self, req: &SynthesisRequest) -> Result<AudioStream> {
         let resp = self.send_request(req).await?;
-        let target_format = req.format;
-        let byte_stream = resp.bytes_stream();
-
-        let stream = futures::stream::unfold(
-            (byte_stream, Vec::<u8>::new(), target_format),
-            |(mut s, mut carry, target)| async move {
-                while let Some(item) = s.next().await {
-                    match item {
-                        Ok(bytes) => {
-                            if bytes.is_empty() {
-                                continue;
-                            }
-                            let mut combined = if carry.is_empty() {
-                                bytes.to_vec()
-                            } else {
-                                let mut v = std::mem::take(&mut carry);
-                                v.extend_from_slice(&bytes);
-                                v
-                            };
-                            if combined.len() % 2 == 1 {
-                                carry.push(combined.pop().unwrap());
-                            }
-                            if combined.is_empty() {
-                                continue;
-                            }
-                            let samples = le_bytes_to_i16(&combined);
-                            let chunk = if let Some(fmt) = target {
-                                let converted = Audio::new(samples, AudioFormat::PCM_24KHZ_MONO)
-                                    .convert_format(fmt);
-                                AudioChunk::new(converted.samples, converted.format)
-                            } else {
-                                AudioChunk::new(samples, AudioFormat::PCM_24KHZ_MONO)
-                            };
-                            return Some((Ok(chunk), (s, carry, target)));
-                        }
-                        Err(e) => return Some((Err(Error::Http(e)), (s, carry, target))),
-                    }
-                }
-                None
-            },
-        );
-        Ok(Box::pin(stream))
+        super::pcm_response_to_stream(resp, "deepgram", AudioFormat::PCM_24KHZ_MONO, req.format)
+            .await
     }
 
     async fn list_voices(&self) -> Result<Vec<VoiceInfo>> {

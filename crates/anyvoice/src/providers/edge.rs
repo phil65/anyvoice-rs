@@ -37,6 +37,10 @@ static CLOCK_SKEW_SECS: AtomicI64 = AtomicI64::new(0);
 pub struct EdgeProvider {
     client: Client,
     default_voice: String,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    #[cfg(test)]
+    ws_endpoint: Option<String>,
 }
 
 impl Default for EdgeProvider {
@@ -50,9 +54,22 @@ impl EdgeProvider {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            client: Client::new(),
+            client: super::default_http_client(),
             default_voice: DEFAULT_VOICE.to_string(),
+            connect_timeout: super::DEFAULT_CONNECT_TIMEOUT,
+            read_timeout: super::DEFAULT_READ_TIMEOUT,
+            #[cfg(test)]
+            ws_endpoint: None,
         }
+    }
+
+    /// Sets custom connect and per-read timeouts for WebSocket and HTTP requests.
+    #[must_use]
+    pub fn with_timeouts(mut self, connect_timeout: Duration, read_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout;
+        self.read_timeout = read_timeout;
+        self.client = super::build_http_client(connect_timeout, read_timeout);
+        self
     }
 
     /// Sets the default Edge voice (e.g. `"en-US-AndrewMultilingualNeural"`, `"de-DE-KatjaNeural"`).
@@ -62,12 +79,29 @@ impl EdgeProvider {
         self
     }
 
+    #[cfg(test)]
+    fn with_ws_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.ws_endpoint = Some(endpoint.into());
+        self
+    }
+
     async fn synthesize_once(&self, req: &SynthesisRequest) -> Result<Audio> {
         let connection_id = Uuid::new_v4().simple().to_string();
         let sec_ms_gec = generate_sec_ms_gec();
-        let ws_url = format!(
-            "wss://{BASE_HOST}/edge/v1?TrustedClientToken={TRUSTED_CLIENT_TOKEN}&ConnectionId={connection_id}&Sec-MS-GEC={sec_ms_gec}&Sec-MS-GEC-Version=2-{CHROMIUM_FULL_VERSION}"
-        );
+        let ws_url = {
+            #[cfg(test)]
+            let override_url = self.ws_endpoint.as_deref();
+            #[cfg(not(test))]
+            let override_url: Option<&str> = None;
+            match override_url {
+                Some(ep) => format!(
+                    "{ep}?TrustedClientToken={TRUSTED_CLIENT_TOKEN}&ConnectionId={connection_id}&Sec-MS-GEC={sec_ms_gec}&Sec-MS-GEC-Version=2-{CHROMIUM_FULL_VERSION}"
+                ),
+                None => format!(
+                    "wss://{BASE_HOST}/edge/v1?TrustedClientToken={TRUSTED_CLIENT_TOKEN}&ConnectionId={connection_id}&Sec-MS-GEC={sec_ms_gec}&Sec-MS-GEC-Version=2-{CHROMIUM_FULL_VERSION}"
+                ),
+            }
+        };
 
         let mut ws_req = ws_url
             .into_client_request()
@@ -93,25 +127,29 @@ impl EdgeProvider {
                 .map_err(|e| Error::WebSocket(e.to_string()))?,
         );
 
-        let (mut ws, _resp) = connect_async(ws_req).await.map_err(|e| {
-            // If server returned HTTP 403 with Date header, adjust global clock skew.
-            if let tokio_tungstenite::tungstenite::Error::Http(resp) = &e
-                && let Some(date_hdr) = resp.headers().get("date").and_then(|v| v.to_str().ok())
-                && let Ok(server_dt) = DateTime::parse_from_rfc2822(date_hdr)
-            {
-                let now = Utc::now().timestamp();
-                CLOCK_SKEW_SECS.store(server_dt.timestamp() - now, Ordering::Relaxed);
-            }
-            Error::WebSocket(format!("Edge TTS handshake failed: {e}"))
-        })?;
+        let (mut ws, _resp) = tokio::time::timeout(self.connect_timeout, connect_async(ws_req))
+            .await
+            .map_err(|_| Error::WebSocket("Edge TTS handshake timed out".into()))?
+            .map_err(|e| {
+                // If server returned HTTP 403 with Date header, adjust global clock skew.
+                if let tokio_tungstenite::tungstenite::Error::Http(resp) = &e
+                    && let Some(date_hdr) = resp.headers().get("date").and_then(|v| v.to_str().ok())
+                    && let Ok(server_dt) = DateTime::parse_from_rfc2822(date_hdr)
+                {
+                    let now = Utc::now().timestamp();
+                    CLOCK_SKEW_SECS.store(server_dt.timestamp() - now, Ordering::Relaxed);
+                }
+                Error::WebSocket(format!("Edge TTS handshake failed: {e}"))
+            })?;
 
         let ts = edge_timestamp();
         let config_msg = format!(
             "X-Timestamp:{ts}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n\
             {{\"context\":{{\"synthesis\":{{\"audio\":{{\"metadataoptions\":{{\"sentenceBoundaryEnabled\":\"false\",\"wordBoundaryEnabled\":\"true\"}},\"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}}}}}\r\n"
         );
-        ws.send(Message::Text(config_msg.into()))
+        tokio::time::timeout(self.read_timeout, ws.send(Message::Text(config_msg.into())))
             .await
+            .map_err(|_| Error::WebSocket("timed out sending speech.config".into()))?
             .map_err(|e| Error::WebSocket(format!("failed sending speech.config: {e}")))?;
 
         let voice = req.voice.as_deref().unwrap_or(&self.default_voice);
@@ -127,14 +165,23 @@ impl EdgeProvider {
         let ssml_msg = format!(
             "X-RequestId:{request_id}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:{ts}Z\r\nPath:ssml\r\n\r\n{ssml}"
         );
-        ws.send(Message::Text(ssml_msg.into()))
+        tokio::time::timeout(self.read_timeout, ws.send(Message::Text(ssml_msg.into())))
             .await
+            .map_err(|_| Error::WebSocket("timed out sending ssml".into()))?
             .map_err(|e| Error::WebSocket(format!("failed sending ssml: {e}")))?;
 
         let mut mp3_bytes = Vec::new();
         let mut timings = Vec::new();
+        let mut turn_ended = false;
+        let mut close_reason: Option<String> = None;
 
-        while let Some(frame) = ws.next().await {
+        loop {
+            let next = tokio::time::timeout(self.read_timeout, ws.next())
+                .await
+                .map_err(|_| Error::WebSocket("Edge TTS read timed out".into()))?;
+            let Some(frame) = next else {
+                break;
+            };
             let msg = frame.map_err(|e| Error::WebSocket(format!("ws read error: {e}")))?;
             match msg {
                 Message::Binary(data) => {
@@ -151,6 +198,7 @@ impl EdgeProvider {
                     let s = text.as_str();
                     if let Some((hdrs, body)) = s.split_once("\r\n\r\n") {
                         if hdrs.contains("Path:turn.end") {
+                            turn_ended = true;
                             break;
                         }
                         if hdrs.contains("Path:audio.metadata") {
@@ -158,11 +206,25 @@ impl EdgeProvider {
                         }
                     }
                 }
-                Message::Close(_) => break,
+                Message::Close(cf) => {
+                    close_reason = Some(match cf {
+                        Some(f) if !f.reason.is_empty() => format!("{} ({})", f.code, f.reason),
+                        Some(f) => f.code.to_string(),
+                        None => "no close code".to_string(),
+                    });
+                    break;
+                }
                 _ => {}
             }
         }
         let _ = ws.close(None).await;
+
+        if !turn_ended {
+            let detail = close_reason.unwrap_or_else(|| "unexpected EOF".to_string());
+            return Err(Error::WebSocket(format!(
+                "Edge TTS connection closed before turn.end: {detail}"
+            )));
+        }
 
         if mp3_bytes.is_empty() {
             return Err(Error::Provider {
@@ -349,6 +411,14 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
 fn parse_metadata_timings(body: &str, out: &mut Vec<WordTiming>) {
     #[derive(Deserialize)]
     struct MetaEnvelope {
@@ -384,7 +454,7 @@ fn parse_metadata_timings(body: &str, out: &mut Vec<WordTiming>) {
                 && !t.text.is_empty()
             {
                 out.push(WordTiming {
-                    text: t.text,
+                    text: xml_unescape(&t.text),
                     // Edge reports 100-nanosecond ticks -> divide by 10_000 for ms.
                     offset_ms: item.data.offset / 10_000,
                     duration_ms: item.data.duration / 10_000,
@@ -410,5 +480,120 @@ mod tests {
         assert_eq!(format_pitch(25.0), "+25Hz");
         assert_eq!(format_pitch(-25.0), "-25Hz");
         assert_eq!(xml_escape("a < b & 'c'"), "a &lt; b &amp; &apos;c&apos;");
+        assert_eq!(
+            xml_unescape("Q&amp;A &lt;now&gt; it&apos;s &quot;ok&quot; &amp;lt;"),
+            "Q&A <now> it's \"ok\" &lt;"
+        );
+    }
+
+    #[test]
+    fn metadata_timings_unescape_xml_entities() {
+        let body = r#"{"Metadata":[{"Type":"WordBoundary","Data":{"Offset":1000000,"Duration":2500000,"text":{"Text":"Q&amp;A"}}},{"Type":"WordBoundary","Data":{"Offset":4000000,"Duration":1500000,"text":{"Text":"&lt;now&gt;"}}},{"Type":"WordBoundary","Data":{"Offset":6000000,"Duration":1000000,"text":{"Text":"it&apos;s"}}}]}"#;
+        let mut out = Vec::new();
+        parse_metadata_timings(body, &mut out);
+        let words: Vec<&str> = out.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(words, vec!["Q&A", "<now>", "it's"]);
+    }
+
+    #[tokio::test]
+    async fn close_before_turn_end_returns_websocket_error_instead_of_partial_audio() {
+        use std::net::TcpListener;
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let mut ws = tokio_tungstenite::tungstenite::accept(stream.unwrap()).unwrap();
+                // Read speech.config and ssml
+                let _ = ws.read();
+                let ssml_text = ws.read().unwrap().to_string();
+                if ssml_text.contains("mid-audio") {
+                    // Send a binary audio frame, then close(1011) without turn.end
+                    let mut frame = vec![0u8, 2, b'a', b'b'];
+                    frame.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+                    let _ = ws.send(Message::Binary(frame.into()));
+                }
+                let _ = ws.close(Some(CloseFrame {
+                    code: CloseCode::Error,
+                    reason: "internal error".into(),
+                }));
+                let _ = ws.flush();
+            }
+        });
+
+        let provider = EdgeProvider::new().with_ws_endpoint(format!("ws://{addr}/edge/v1"));
+
+        let err_mid = provider
+            .synthesize_once(&SynthesisRequest::new("cut mid-audio"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_mid, Error::WebSocket(ref msg) if msg.contains("1011") && msg.contains("internal error")),
+            "expected WebSocket close error, got {err_mid:?}"
+        );
+
+        let err_before = provider
+            .synthesize_once(&SynthesisRequest::new("drop before audio"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_before, Error::WebSocket(ref msg) if msg.contains("1011")),
+            "expected WebSocket close error before audio, got {err_before:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn handshake_and_read_timeouts_return_websocket_error() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        // 1. Server accepts TCP connection and never completes WS handshake.
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = silent.accept() {
+                let mut buf = [0u8; 64];
+                let _ = stream.read(&mut buf);
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+
+        let provider = EdgeProvider::new()
+            .with_ws_endpoint(format!("ws://{silent_addr}/edge/v1"))
+            .with_timeouts(Duration::from_millis(80), Duration::from_millis(80));
+        let err = provider
+            .synthesize_once(&SynthesisRequest::new("hello"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::WebSocket(ref msg) if msg.contains("timed out")),
+            "expected handshake timeout, got {err:?}"
+        );
+
+        // 2. Server completes WS handshake and stalls before sending turn.end.
+        let stalled = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stalled_addr = stalled.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((stream, _)) = stalled.accept() {
+                let mut ws = tokio_tungstenite::tungstenite::accept(stream).unwrap();
+                let _ = ws.read();
+                let _ = ws.read();
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+
+        let provider2 = EdgeProvider::new()
+            .with_ws_endpoint(format!("ws://{stalled_addr}/edge/v1"))
+            .with_timeouts(Duration::from_secs(2), Duration::from_millis(80));
+        let err2 = provider2
+            .synthesize_once(&SynthesisRequest::new("hello"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err2, Error::WebSocket(ref msg) if msg.contains("timed out")),
+            "expected read timeout, got {err2:?}"
+        );
     }
 }

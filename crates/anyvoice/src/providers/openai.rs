@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -15,10 +16,9 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::audio::{
-    Audio, AudioChunk, AudioFormat, WordTiming, estimate_word_timings, le_bytes_to_i16,
-};
+use crate::audio::{Audio, AudioChunk, AudioFormat, WordTiming, estimate_word_timings};
 use crate::error::{Error, Result};
+use crate::providers::pcm_delta_to_samples;
 use crate::types::{AudioStream, Gender, SynthesisRequest, TtsProvider, VoiceInfo};
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
@@ -60,7 +60,7 @@ impl OpenAiProvider {
     #[must_use]
     pub fn new(api_key: impl Into<String>) -> Self {
         Self {
-            client: Client::new(),
+            client: super::default_http_client(),
             api_key: SecretString::from(api_key.into()),
             provider_id: "openai",
             base_url: DEFAULT_BASE_URL.to_string(),
@@ -71,6 +71,13 @@ impl OpenAiProvider {
             extra_body: Map::new(),
             no_sse_models: Arc::new(Mutex::new(HashSet::new())),
         }
+    }
+
+    /// Sets custom connect and per-read timeouts for HTTP requests.
+    #[must_use]
+    pub fn with_timeouts(mut self, connect_timeout: Duration, read_timeout: Duration) -> Self {
+        self.client = super::build_http_client(connect_timeout, read_timeout);
+        self
     }
 
     /// Creates a provider reading `OPENAI_API_KEY` from the environment.
@@ -329,28 +336,6 @@ fn is_sse_unsupported_error(status: StatusCode, body: &str) -> bool {
     status == StatusCode::NOT_FOUND && body.to_ascii_lowercase().contains("stream_format")
 }
 
-/// Whole frames of 16-bit samples from `bytes`; a partial frame waits in `carry`.
-fn pcm_delta_to_samples(bytes: &[u8], carry: &mut Vec<u8>, format: AudioFormat) -> Vec<i16> {
-    if bytes.is_empty() {
-        return Vec::new();
-    }
-    let mut combined = if carry.is_empty() {
-        bytes.to_vec()
-    } else {
-        let mut v = std::mem::take(carry);
-        v.extend_from_slice(bytes);
-        v
-    };
-    let frame_bytes = 2 * usize::from(format.channels.max(1));
-    let whole = combined.len() - combined.len() % frame_bytes;
-    carry.extend_from_slice(&combined[whole..]);
-    combined.truncate(whole);
-    if combined.is_empty() {
-        return Vec::new();
-    }
-    le_bytes_to_i16(&combined)
-}
-
 fn canonical_json(value: &Value) -> String {
     match value {
         Value::Object(map) => {
@@ -568,6 +553,12 @@ impl TtsProvider for OpenAiProvider {
                 .or(header_format)
                 .unwrap_or(AudioFormat::PCM_24KHZ_MONO);
             let mut audio = Audio::from_pcm_le(&pcm_bytes, format);
+            if audio.is_empty() {
+                return Err(Error::Provider {
+                    provider: self.provider_id,
+                    message: "empty audio response".into(),
+                });
+            }
             audio.timings = if timings.is_empty() {
                 estimate_word_timings(&req.text, audio.duration_ms())
             } else {
@@ -575,10 +566,12 @@ impl TtsProvider for OpenAiProvider {
             };
             audio
         } else {
+            let ct = super::content_type_essence(&resp);
             let format =
                 header_pcm_format(&resp, "content-type").unwrap_or(AudioFormat::PCM_24KHZ_MONO);
             let bytes = resp.bytes().await?;
-            let mut audio = Audio::from_pcm_le(&bytes, format);
+            let mut audio =
+                super::decode_pcm_or_container(self.provider_id, ct.as_deref(), &bytes, format)?;
             audio.timings = estimate_word_timings(&req.text, audio.duration_ms());
             audio
         };
@@ -596,30 +589,13 @@ impl TtsProvider for OpenAiProvider {
         if !is_sse {
             let source_format =
                 header_pcm_format(&resp, "content-type").unwrap_or(AudioFormat::PCM_24KHZ_MONO);
-            let byte_stream = resp.bytes_stream();
-
-            let stream = futures::stream::unfold(
-                (byte_stream, Vec::<u8>::new(), source_format, target_format),
-                |(mut s, mut carry, src_fmt, target)| async move {
-                    while let Some(item) = s.next().await {
-                        match item {
-                            Ok(bytes) => {
-                                let samples = pcm_delta_to_samples(&bytes, &mut carry, src_fmt);
-                                if samples.is_empty() {
-                                    continue;
-                                }
-                                let chunk = make_chunk(samples, src_fmt, target, Vec::new());
-                                return Some((Ok(chunk), (s, carry, src_fmt, target)));
-                            }
-                            Err(e) => {
-                                return Some((Err(Error::Http(e)), (s, carry, src_fmt, target)));
-                            }
-                        }
-                    }
-                    None
-                },
-            );
-            return Ok(Box::pin(stream));
+            return super::pcm_response_to_stream(
+                resp,
+                self.provider_id,
+                source_format,
+                target_format,
+            )
+            .await;
         }
 
         let source_format =
@@ -632,6 +608,7 @@ impl TtsProvider for OpenAiProvider {
             line_buf: Vec<u8>,
             pcm_carry: Vec<u8>,
             pending_timings: Vec<WordTiming>,
+            emitted_audio: bool,
             done: bool,
             source_format: AudioFormat,
             target: Option<AudioFormat>,
@@ -643,6 +620,7 @@ impl TtsProvider for OpenAiProvider {
             line_buf: Vec::new(),
             pcm_carry: Vec::new(),
             pending_timings: Vec::new(),
+            emitted_audio: false,
             done: false,
             source_format,
             target: target_format,
@@ -668,6 +646,7 @@ impl TtsProvider for OpenAiProvider {
                             if samples.is_empty() {
                                 continue;
                             }
+                            st.emitted_audio = true;
                             let timings = std::mem::take(&mut st.pending_timings);
                             let chunk = make_chunk(samples, st.source_format, st.target, timings);
                             return Some((Ok(chunk), st));
@@ -675,6 +654,15 @@ impl TtsProvider for OpenAiProvider {
                         Ok(ParsedSse::Timings(t)) => st.pending_timings.extend(t),
                         Ok(ParsedSse::Done { .. }) => {
                             st.done = true;
+                            if !st.emitted_audio {
+                                return Some((
+                                    Err(Error::Provider {
+                                        provider: st.provider_id,
+                                        message: "empty audio response".into(),
+                                    }),
+                                    st,
+                                ));
+                            }
                             if let Some(chunk) = trailing_timings_chunk(
                                 &mut st.pending_timings,
                                 st.source_format,
@@ -713,6 +701,7 @@ impl TtsProvider for OpenAiProvider {
                                         );
                                         if !samples.is_empty() {
                                             st.done = true;
+                                            st.emitted_audio = true;
                                             let timings = std::mem::take(&mut st.pending_timings);
                                             let chunk = make_chunk(
                                                 samples,
@@ -733,6 +722,15 @@ impl TtsProvider for OpenAiProvider {
                             }
                         }
                         st.done = true;
+                        if !st.emitted_audio {
+                            return Some((
+                                Err(Error::Provider {
+                                    provider: st.provider_id,
+                                    message: "empty audio response".into(),
+                                }),
+                                st,
+                            ));
+                        }
                         if let Some(chunk) = trailing_timings_chunk(
                             &mut st.pending_timings,
                             st.source_format,
@@ -993,5 +991,144 @@ mod tests {
         let body_a = pa.build_request_body(&req, false);
         assert_eq!(body_a["b"], 2);
         assert_eq!(body_a["provider"]["zdr"], true);
+    }
+
+    #[tokio::test]
+    async fn rejects_non_audio_200_and_empty_body_and_decodes_wav_200() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let wav_audio = Audio::new(vec![1234, -1234, 5678, -5678], AudioFormat::new(44_100, 2));
+        let wav_bytes = wav_audio.to_wav_bytes();
+        let wav_bytes_clone = wav_bytes.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for (idx, stream) in listener.incoming().take(5).enumerate() {
+                let mut s = stream.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                match idx {
+                    // 0: 200 application/json error
+                    0 => {
+                        let body = br#"{"error":"bad proxy response"}"#;
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes());
+                        let _ = s.write_all(body);
+                    }
+                    // 1: 200 empty body
+                    1 => {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    // 2: 200 WAV with audio/wav content type (synthesize)
+                    2 => {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            wav_bytes_clone.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes());
+                        let _ = s.write_all(&wav_bytes_clone);
+                    }
+                    // 3: 200 WAV with application/octet-stream (magic sniffing in synthesize_stream)
+                    3 => {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            wav_bytes_clone.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes());
+                        let _ = s.write_all(&wav_bytes_clone);
+                    }
+                    // 4: 200 empty body in synthesize_stream
+                    _ => {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+            }
+        });
+
+        let provider = OpenAiProvider::new("key").with_base_url(format!("http://{addr}"));
+        let req = SynthesisRequest::new("hello");
+
+        let err_json = provider.synthesize(&req).await.unwrap_err();
+        assert!(
+            err_json.to_string().contains("application/json")
+                && err_json.to_string().contains("bad proxy response"),
+            "got {err_json}"
+        );
+
+        let err_empty = provider.synthesize(&req).await.unwrap_err();
+        assert!(err_empty.to_string().contains("empty"), "got {err_empty}");
+
+        let decoded = provider.synthesize(&req).await.unwrap();
+        assert_eq!(decoded.format, AudioFormat::new(44_100, 2));
+        assert_eq!(decoded.samples, wav_audio.samples);
+
+        let mut stream = provider.synthesize_stream(&req).await.unwrap();
+        let chunk = stream.next().await.unwrap().unwrap();
+        assert_eq!(chunk.format, AudioFormat::new(44_100, 2));
+        assert_eq!(chunk.samples, wav_audio.samples);
+
+        let mut empty_stream = provider.synthesize_stream(&req).await.unwrap();
+        let err_stream_empty = empty_stream.next().await.unwrap().unwrap_err();
+        assert!(
+            err_stream_empty.to_string().contains("empty"),
+            "got {err_stream_empty}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_http_server_fails_with_read_timeout() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for (idx, stream) in listener.incoming().take(2).enumerate() {
+                let mut s = stream.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                if idx == 1 {
+                    // Send headers and partial body, then stall.
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nContent-Length: 48000\r\n\r\n\x00\x01\x02\x03",
+                    );
+                    let _ = s.flush();
+                }
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+
+        let provider = OpenAiProvider::new("key")
+            .with_base_url(format!("http://{addr}"))
+            .with_timeouts(Duration::from_millis(100), Duration::from_millis(100));
+
+        // 1. Server accepts and never sends headers.
+        let err1 = provider
+            .synthesize(&SynthesisRequest::new("hello"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err1, Error::Http(ref e) if e.is_timeout()),
+            "got {err1:?}"
+        );
+
+        // 2. Server stalls mid-body.
+        let err2 = provider
+            .synthesize(&SynthesisRequest::new("hello"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err2, Error::Http(ref e) if e.is_timeout()),
+            "got {err2:?}"
+        );
     }
 }

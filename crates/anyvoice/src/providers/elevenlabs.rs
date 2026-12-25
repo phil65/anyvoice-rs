@@ -1,16 +1,15 @@
 //! ElevenLabs Text-to-Speech streaming provider.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use futures::StreamExt;
 use reqwest::Client;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 
-use crate::audio::{
-    Audio, AudioChunk, AudioFormat, WordTiming, estimate_word_timings, le_bytes_to_i16,
-};
+use crate::audio::{Audio, AudioFormat, WordTiming, estimate_word_timings};
 use crate::error::{Error, Result};
 use crate::types::{AudioStream, Gender, SynthesisRequest, TtsProvider, VoiceInfo};
 
@@ -33,12 +32,19 @@ impl ElevenLabsProvider {
     #[must_use]
     pub fn new(api_key: impl Into<String>) -> Self {
         Self {
-            client: Client::new(),
+            client: super::default_http_client(),
             api_key: SecretString::from(api_key.into()),
             base_url: DEFAULT_BASE_URL.to_string(),
             model_id: DEFAULT_MODEL.to_string(),
             default_voice: DEFAULT_VOICE_ID.to_string(),
         }
+    }
+
+    /// Sets custom connect and per-read timeouts for HTTP requests.
+    #[must_use]
+    pub fn with_timeouts(mut self, connect_timeout: Duration, read_timeout: Duration) -> Self {
+        self.client = super::build_http_client(connect_timeout, read_timeout);
+        self
     }
 
     /// Creates a provider reading `ELEVENLABS_API_KEY` from the environment.
@@ -174,6 +180,12 @@ impl TtsProvider for ElevenLabsProvider {
             .map_err(|e| Error::Codec(format!("invalid ElevenLabs base64 audio: {e}")))?;
 
         let mut audio = Audio::from_pcm_le(&bytes, AudioFormat::PCM_24KHZ_MONO);
+        if audio.is_empty() {
+            return Err(Error::Provider {
+                provider: "elevenlabs",
+                message: "empty audio response".into(),
+            });
+        }
         let native_timings = parsed
             .alignment
             .or(parsed.normalized_alignment)
@@ -192,48 +204,8 @@ impl TtsProvider for ElevenLabsProvider {
 
     async fn synthesize_stream(&self, req: &SynthesisRequest) -> Result<AudioStream> {
         let resp = self.send_request(req, "/stream").await?;
-        let target_format = req.format;
-        let byte_stream = resp.bytes_stream();
-
-        let stream = futures::stream::unfold(
-            (byte_stream, Vec::<u8>::new(), target_format),
-            |(mut s, mut carry, target)| async move {
-                while let Some(item) = s.next().await {
-                    match item {
-                        Ok(bytes) => {
-                            if bytes.is_empty() {
-                                continue;
-                            }
-                            let mut combined = if carry.is_empty() {
-                                bytes.to_vec()
-                            } else {
-                                let mut v = std::mem::take(&mut carry);
-                                v.extend_from_slice(&bytes);
-                                v
-                            };
-                            if combined.len() % 2 == 1 {
-                                carry.push(combined.pop().unwrap());
-                            }
-                            if combined.is_empty() {
-                                continue;
-                            }
-                            let samples = le_bytes_to_i16(&combined);
-                            let chunk = if let Some(fmt) = target {
-                                let converted = Audio::new(samples, AudioFormat::PCM_24KHZ_MONO)
-                                    .convert_format(fmt);
-                                AudioChunk::new(converted.samples, converted.format)
-                            } else {
-                                AudioChunk::new(samples, AudioFormat::PCM_24KHZ_MONO)
-                            };
-                            return Some((Ok(chunk), (s, carry, target)));
-                        }
-                        Err(e) => return Some((Err(Error::Http(e)), (s, carry, target))),
-                    }
-                }
-                None
-            },
-        );
-        Ok(Box::pin(stream))
+        super::pcm_response_to_stream(resp, "elevenlabs", AudioFormat::PCM_24KHZ_MONO, req.format)
+            .await
     }
 
     async fn list_voices(&self) -> Result<Vec<VoiceInfo>> {

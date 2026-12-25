@@ -137,6 +137,12 @@ impl<P: TtsProvider> TtsProvider for CachedProvider<P> {
             return Ok(hit);
         }
         let audio = self.inner.synthesize(req).await?;
+        if audio.is_empty() {
+            return Err(crate::error::Error::Provider {
+                provider: self.inner.id(),
+                message: "provider returned empty audio".into(),
+            });
+        }
         let _ = self.write_cached(&key, &audio);
         Ok(audio)
     }
@@ -214,5 +220,33 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(a1, a2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct EmptyProvider;
+
+    #[async_trait]
+    impl TtsProvider for EmptyProvider {
+        fn id(&self) -> &'static str {
+            "empty"
+        }
+
+        async fn synthesize(&self, _req: &SynthesisRequest) -> Result<Audio> {
+            Ok(Audio::new(Vec::new(), AudioFormat::PCM_24KHZ_MONO))
+        }
+
+        async fn list_voices(&self) -> Result<Vec<VoiceInfo>> {
+            Ok(vec![])
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_to_cache_empty_audio() {
+        let dir =
+            std::env::temp_dir().join(format!("anyvoice-cache-empty-{}", uuid::Uuid::new_v4()));
+        let cached = CachedProvider::new(EmptyProvider, &dir);
+        let req = SynthesisRequest::new("hello");
+        let err = cached.synthesize(&req).await.unwrap_err();
+        assert!(err.to_string().contains("empty"), "got {err}");
+        assert!(!dir.exists(), "empty audio must not be written to cache");
     }
 }
