@@ -334,15 +334,11 @@ fn parse_sse_data_line(json_str: &str) -> Result<ParsedSse> {
     }
 }
 
-fn trailing_timings_chunk(
-    pending: &mut Vec<WordTiming>,
-    target: Option<AudioFormat>,
-) -> Option<AudioChunk> {
+fn trailing_timings_chunk(pending: &mut Vec<WordTiming>) -> Option<AudioChunk> {
     if pending.is_empty() {
         return None;
     }
-    let format = target.unwrap_or(AudioFormat::PCM_24KHZ_MONO);
-    let mut chunk = AudioChunk::new(Vec::new(), format);
+    let mut chunk = AudioChunk::new(Vec::new(), AudioFormat::PCM_24KHZ_MONO);
     chunk.timings = std::mem::take(pending);
     Some(chunk)
 }
@@ -445,7 +441,6 @@ impl TtsProvider for CartesiaProvider {
             pending_timings: Vec<WordTiming>,
             emitted_audio: bool,
             done: bool,
-            target: Option<AudioFormat>,
         }
 
         let state = State {
@@ -455,7 +450,6 @@ impl TtsProvider for CartesiaProvider {
             pending_timings: Vec::new(),
             emitted_audio: false,
             done: false,
-            target: target_format,
         };
 
         let out = futures::stream::unfold(state, |mut st| async move {
@@ -486,13 +480,7 @@ impl TtsProvider for CartesiaProvider {
                                 continue;
                             }
                             let samples = le_bytes_to_i16(&combined);
-                            let mut chunk = if let Some(fmt) = st.target {
-                                let converted = Audio::new(samples, AudioFormat::PCM_24KHZ_MONO)
-                                    .convert_format(fmt);
-                                AudioChunk::new(converted.samples, converted.format)
-                            } else {
-                                AudioChunk::new(samples, AudioFormat::PCM_24KHZ_MONO)
-                            };
+                            let mut chunk = AudioChunk::new(samples, AudioFormat::PCM_24KHZ_MONO);
                             if !st.pending_timings.is_empty() {
                                 chunk.timings = std::mem::take(&mut st.pending_timings);
                             }
@@ -511,9 +499,7 @@ impl TtsProvider for CartesiaProvider {
                                     st,
                                 ));
                             }
-                            if let Some(chunk) =
-                                trailing_timings_chunk(&mut st.pending_timings, st.target)
-                            {
+                            if let Some(chunk) = trailing_timings_chunk(&mut st.pending_timings) {
                                 return Some((Ok(chunk), st));
                             }
                             return None;
@@ -554,19 +540,10 @@ impl TtsProvider for CartesiaProvider {
                                             st.done = true;
                                             st.emitted_audio = true;
                                             let samples = le_bytes_to_i16(&combined);
-                                            let mut chunk = if let Some(fmt) = st.target {
-                                                let converted = Audio::new(
-                                                    samples,
-                                                    AudioFormat::PCM_24KHZ_MONO,
-                                                )
-                                                .convert_format(fmt);
-                                                AudioChunk::new(converted.samples, converted.format)
-                                            } else {
-                                                AudioChunk::new(
-                                                    samples,
-                                                    AudioFormat::PCM_24KHZ_MONO,
-                                                )
-                                            };
+                                            let mut chunk = AudioChunk::new(
+                                                samples,
+                                                AudioFormat::PCM_24KHZ_MONO,
+                                            );
                                             if !st.pending_timings.is_empty() {
                                                 chunk.timings =
                                                     std::mem::take(&mut st.pending_timings);
@@ -593,9 +570,7 @@ impl TtsProvider for CartesiaProvider {
                                 st,
                             ));
                         }
-                        if let Some(chunk) =
-                            trailing_timings_chunk(&mut st.pending_timings, st.target)
-                        {
+                        if let Some(chunk) = trailing_timings_chunk(&mut st.pending_timings) {
                             return Some((Ok(chunk), st));
                         }
                         return None;
@@ -603,7 +578,11 @@ impl TtsProvider for CartesiaProvider {
                 }
             }
         });
-        Ok(Box::pin(out))
+        let stream: AudioStream = Box::pin(out);
+        Ok(match target_format {
+            Some(target) => crate::audio::resample_stream(stream, target),
+            None => stream,
+        })
     }
 
     async fn list_voices(&self) -> Result<Vec<VoiceInfo>> {
