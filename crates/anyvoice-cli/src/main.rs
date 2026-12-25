@@ -1,4 +1,4 @@
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -225,6 +225,14 @@ fn read_text(arg: Option<String>) -> anyvoice::Result<String> {
     }
 }
 
+/// Prints to stdout. Ends the program if the reader has closed it, as in `anyvoice voices | head`.
+fn print_line(line: std::fmt::Arguments<'_>) -> anyvoice::Result<()> {
+    match writeln!(std::io::stdout(), "{line}") {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => std::process::exit(0),
+        result => Ok(result?),
+    }
+}
+
 struct DynProvider(Arc<dyn TtsProvider>);
 
 #[async_trait::async_trait]
@@ -327,7 +335,7 @@ async fn run() -> anyvoice::Result<()> {
                     "samples": audio.samples.len(),
                     "timingsCount": audio.timings.len(),
                 });
-                println!("{}", serde_json::to_string_pretty(&meta)?);
+                print_line(format_args!("{}", serde_json::to_string_pretty(&meta)?))?;
             } else {
                 eprintln!(
                     "wrote {} ({:.2}s, {} Hz, {} ch, {} word timings)",
@@ -378,16 +386,16 @@ async fn run() -> anyvoice::Result<()> {
                 });
             }
             if json {
-                println!("{}", serde_json::to_string_pretty(&voices)?);
+                print_line(format_args!("{}", serde_json::to_string_pretty(&voices)?))?;
             } else {
                 for v in voices {
-                    println!(
+                    print_line(format_args!(
                         "{:<36} {:<10} {:?}  {}",
                         v.id,
                         v.locale.as_deref().unwrap_or("-"),
                         v.gender,
                         v.name
-                    );
+                    ))?;
                 }
             }
         }
@@ -417,10 +425,13 @@ async fn run() -> anyvoice::Result<()> {
                 });
             }
             if json {
-                println!("{}", serde_json::to_string_pretty(&models)?);
+                print_line(format_args!("{}", serde_json::to_string_pretty(&models)?))?;
             } else {
                 for m in models {
-                    println!("{:<44} {:>4} voices  {}", m.id, m.voice_count, m.name);
+                    print_line(format_args!(
+                        "{:<44} {:>4} voices  {}",
+                        m.id, m.voice_count, m.name
+                    ))?;
                 }
             }
         }
