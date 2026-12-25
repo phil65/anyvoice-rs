@@ -219,63 +219,127 @@ where
     }
 }
 
+/// How long the device may take nothing from a filled queue before playback counts as failed.
+#[cfg(feature = "playback")]
+const MAX_STALL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The same after an error that can be temporary.
+#[cfg(feature = "playback")]
+const MAX_STALL_AFTER_ERROR: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The audio on its way to the device, shared by the sink, its thread and the callbacks of `cpal`.
+#[cfg(feature = "playback")]
+#[derive(Default)]
+struct SpeakerState {
+    queue: Mutex<std::collections::VecDeque<f32>>,
+    cancelled: std::sync::atomic::AtomicBool,
+    /// Why the device plays nothing any more
+    failure: Mutex<Option<String>>,
+    /// The last error that can be temporary, until the device goes on playing
+    last_error: Mutex<Option<String>>,
+}
+
+#[cfg(feature = "playback")]
+impl SpeakerState {
+    fn queue(&self) -> std::sync::MutexGuard<'_, std::collections::VecDeque<f32>> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn last_error(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.last_error.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Remembers the first failure.
+    fn fail(&self, message: String) {
+        self.failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(message);
+    }
+
+    fn check(&self) -> Result<()> {
+        match &*self.failure.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some(message) => Err(crate::error::Error::Playback(format!(
+                "the audio device has stopped playing: {message}"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Blocks until at most `max_samples` are left in the queue, or playback was cancelled. Fails if
+    /// the device is gone, or takes nothing for too long.
+    fn wait_until_played(&self, max_samples: usize) -> Result<()> {
+        self.wait(max_samples, MAX_STALL, MAX_STALL_AFTER_ERROR)
+    }
+
+    fn wait(
+        &self,
+        max_samples: usize,
+        max_stall: std::time::Duration,
+        max_stall_after_error: std::time::Duration,
+    ) -> Result<()> {
+        const STEP: std::time::Duration = std::time::Duration::from_millis(10);
+
+        let mut last_len = usize::MAX;
+        // Counted in steps: the clock may go on while the computer sleeps
+        let mut stalled = std::time::Duration::ZERO;
+        while !self.is_cancelled() {
+            self.check()?;
+            let len = self.queue().len();
+            if len <= max_samples {
+                break;
+            }
+            let mut last_error = self.last_error();
+            if len < last_len {
+                stalled = std::time::Duration::ZERO;
+                *last_error = None;
+            }
+            match &*last_error {
+                Some(error) if stalled >= max_stall_after_error => self.fail(error.clone()),
+                None if stalled >= max_stall => self.fail("no reaction".into()),
+                _ => {}
+            }
+            drop(last_error);
+            last_len = len;
+            std::thread::sleep(STEP);
+            stalled += STEP;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(feature = "playback")]
 fn run_speaker_loop(
     rx: std::sync::mpsc::Receiver<Vec<f32>>,
-    queue_bg: &Mutex<std::collections::VecDeque<f32>>,
-    cancelled_bg: &std::sync::atomic::AtomicBool,
+    state: &SpeakerState,
     max_queue_samples: usize,
-) {
-    use std::sync::atomic::Ordering;
-
+) -> Result<()> {
     while let Ok(buf) = rx.recv() {
-        if cancelled_bg.load(Ordering::Acquire) {
-            break;
+        if state.is_cancelled() {
+            return Ok(());
         }
-        {
-            let mut q = queue_bg.lock().unwrap_or_else(|e| e.into_inner());
-            q.extend(buf);
-        }
+        state.queue().extend(buf);
         // Apply backpressure once ~1 s of audio is buffered so `SpeechStream` prefetch
         // bounds ahead-of-playback synthesis requests and memory usage.
-        while !cancelled_bg.load(Ordering::Acquire) {
-            let len = queue_bg.lock().unwrap_or_else(|e| e.into_inner()).len();
-            if len < max_queue_samples {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        if cancelled_bg.load(Ordering::Acquire) {
-            break;
-        }
+        state.wait_until_played(max_queue_samples - 1)?;
     }
-    if !cancelled_bg.load(Ordering::Acquire) {
-        // Drain remaining audio smoothly before dropping stream.
-        loop {
-            if cancelled_bg.load(Ordering::Acquire) {
-                break;
-            }
-            let empty = queue_bg
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_empty();
-            if empty {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(15));
-        }
-        if !cancelled_bg.load(Ordering::Acquire) {
-            std::thread::sleep(std::time::Duration::from_millis(40));
-        }
+    // Drain remaining audio smoothly before dropping stream.
+    state.wait_until_played(0)?;
+    if !state.is_cancelled() {
+        std::thread::sleep(std::time::Duration::from_millis(40));
     }
+    Ok(())
 }
 
 /// Speaker playback sink backed by `cpal` (cross-platform, no PortAudio dependency).
 #[cfg(feature = "playback")]
 pub struct SpeakerSink {
     tx: Option<std::sync::mpsc::SyncSender<Vec<f32>>>,
-    queue: Arc<Mutex<std::collections::VecDeque<f32>>>,
-    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    state: Arc<SpeakerState>,
     device_format: AudioFormat,
     resampler: Option<StreamResampler>,
     handle: Option<std::thread::JoinHandle<Result<()>>>,
@@ -286,9 +350,7 @@ pub struct SpeakerSink {
 impl SpeakerSink {
     /// Opens the system default audio output device for streaming playback.
     pub fn open_default() -> Result<Self> {
-        use std::collections::VecDeque;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
+        use cpal::ErrorKind;
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
         use crate::error::Error;
@@ -306,10 +368,8 @@ impl SpeakerSink {
         let max_queue_samples = (sample_rate as usize * channels as usize).max(1);
 
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(0);
-        let queue = Arc::new(Mutex::new(VecDeque::<f32>::new()));
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let queue_bg = Arc::clone(&queue);
-        let cancelled_bg = Arc::clone(&cancelled);
+        let state = Arc::new(SpeakerState::default());
+        let state_bg = Arc::clone(&state);
         let ready = Arc::new((Mutex::new(None::<Result<()>>), std::sync::Condvar::new()));
         let ready_bg = Arc::clone(&ready);
 
@@ -317,23 +377,30 @@ impl SpeakerSink {
             .name("anyvoice-speaker".into())
             .spawn(move || -> Result<()> {
                 let config: cpal::StreamConfig = supported.into();
-                let q_cb = Arc::clone(&queue_bg);
-                let c_cb = Arc::clone(&cancelled_bg);
+                let audio = Arc::clone(&state_bg);
+                let errors = Arc::clone(&state_bg);
 
                 let stream_res = device.build_output_stream(
                     config,
                     move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                        if c_cb.load(Ordering::Acquire) {
+                        if audio.is_cancelled() {
                             data.fill(0.0);
                             return;
                         }
-                        let mut q = q_cb.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut q = audio.queue();
                         for sample in data.iter_mut() {
                             *sample = q.pop_front().unwrap_or(0.0);
                         }
                     },
-                    move |err| {
+                    move |err: cpal::Error| {
                         tracing::warn!("cpal output stream error: {err}");
+                        match err.kind() {
+                            ErrorKind::DeviceNotAvailable
+                            | ErrorKind::HostUnavailable
+                            | ErrorKind::StreamInvalidated => errors.fail(err.to_string()),
+                            // The stream may go on
+                            _ => *errors.last_error() = Some(err.to_string()),
+                        }
                     },
                     None,
                 );
@@ -360,9 +427,9 @@ impl SpeakerSink {
                     }
                 };
 
-                run_speaker_loop(rx, &queue_bg, &cancelled_bg, max_queue_samples);
+                let result = run_speaker_loop(rx, &state_bg, max_queue_samples);
                 drop(stream);
-                Ok(())
+                result
             })?;
 
         let mut g = ready.0.lock().unwrap();
@@ -373,8 +440,7 @@ impl SpeakerSink {
 
         Ok(Self {
             tx: Some(tx),
-            queue,
-            cancelled,
+            state,
             device_format,
             resampler: None,
             handle: Some(handle),
@@ -384,9 +450,10 @@ impl SpeakerSink {
 
     /// Immediately silences and discards any queued audio.
     pub fn abort(&mut self) {
-        self.cancelled
+        self.state
+            .cancelled
             .store(true, std::sync::atomic::Ordering::Release);
-        self.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.state.queue().clear();
         self.tx.take();
     }
 }
@@ -405,6 +472,7 @@ impl Drop for SpeakerSink {
 #[async_trait]
 impl AudioSink for SpeakerSink {
     async fn write(&mut self, chunk: AudioChunk) -> Result<()> {
+        self.state.check()?;
         let Some(tx) = &self.tx else {
             return Ok(());
         };
@@ -440,25 +508,19 @@ impl AudioSink for SpeakerSink {
         tokio::task::spawn_blocking(move || tx_clone.send(f32s))
             .await
             .map_err(|e| crate::error::Error::Playback(format!("speaker send join error: {e}")))?
-            .map_err(|_| crate::error::Error::Playback("speaker thread closed".into()))?;
-        Ok(())
+            .or_else(|_| {
+                self.state.check()?;
+                Err(crate::error::Error::Playback(
+                    "speaker thread closed".into(),
+                ))
+            })
     }
 
     async fn drain(&mut self) -> Result<()> {
-        let queue = Arc::clone(&self.queue);
-        let cancelled = Arc::clone(&self.cancelled);
-        tokio::task::spawn_blocking(move || {
-            while !cancelled.load(std::sync::atomic::Ordering::Acquire) {
-                let empty = queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-                if empty {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-        })
-        .await
-        .map_err(|e| crate::error::Error::Playback(format!("speaker drain join error: {e}")))?;
-        Ok(())
+        let state = Arc::clone(&self.state);
+        tokio::task::spawn_blocking(move || state.wait_until_played(0))
+            .await
+            .map_err(|e| crate::error::Error::Playback(format!("speaker drain join error: {e}")))?
     }
 
     async fn finish(&mut self) -> Result<()> {
@@ -484,7 +546,6 @@ impl AudioSink for SpeakerSink {
 
 #[cfg(all(test, feature = "playback"))]
 mod playback_tests {
-    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
@@ -498,13 +559,11 @@ mod playback_tests {
         let max_queue_samples =
             (device_format.sample_rate as usize * device_format.channels as usize).max(1);
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(0);
-        let queue = Arc::new(Mutex::new(VecDeque::<f32>::new()));
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(SpeakerState::default());
         let heard_samples = Arc::new(AtomicUsize::new(0));
         let speaker_done = Arc::new(AtomicBool::new(false));
 
-        let queue_bg = Arc::clone(&queue);
-        let cancelled_bg = Arc::clone(&cancelled);
+        let state_bg = Arc::clone(&state);
         let heard_bg = Arc::clone(&heard_samples);
         let done_bg = Arc::clone(&speaker_done);
         let samples_per_10ms = max_queue_samples / 100;
@@ -512,15 +571,15 @@ mod playback_tests {
         let handle = std::thread::spawn(move || -> Result<()> {
             let stop_cb = Arc::new(AtomicBool::new(false));
             let stop_cb_thread = Arc::clone(&stop_cb);
-            let q_cb = Arc::clone(&queue_bg);
-            let c_cb = Arc::clone(&cancelled_bg);
+            let audio = Arc::clone(&state_bg);
             let cb_thread = std::thread::spawn(move || {
                 let start = Instant::now();
                 let mut tick = 0u32;
                 while !stop_cb_thread.load(Ordering::Acquire) {
                     tick += 1;
-                    if !c_cb.load(Ordering::Acquire) {
-                        let mut q = q_cb.lock().unwrap_or_else(|e| e.into_inner());
+                    let has_failed = audio.failure.lock().unwrap().is_some();
+                    if !audio.is_cancelled() && !has_failed {
+                        let mut q = audio.queue();
                         let mut loud = 0usize;
                         for _ in 0..samples_per_10ms {
                             if let Some(s) = q.pop_front()
@@ -538,17 +597,16 @@ mod playback_tests {
                 }
             });
 
-            run_speaker_loop(rx, &queue_bg, &cancelled_bg, max_queue_samples);
+            let result = run_speaker_loop(rx, &state_bg, max_queue_samples);
             stop_cb.store(true, Ordering::Release);
             let _ = cb_thread.join();
             done_bg.store(true, Ordering::Release);
-            Ok(())
+            result
         });
 
         let sink = SpeakerSink {
             tx: Some(tx),
-            queue,
-            cancelled,
+            state,
             device_format,
             resampler: None,
             handle: Some(handle),
@@ -568,6 +626,58 @@ mod playback_tests {
         }
         sink.finish().await.unwrap();
         assert_eq!(heard.load(Ordering::Relaxed), 4800 * 2);
+    }
+
+    #[tokio::test]
+    async fn a_failing_device_ends_playback_with_an_error() {
+        let fmt = AudioFormat::new(24_000, 1);
+        let two_seconds = || AudioChunk::new(vec![1000; 48_000], fmt);
+        let is_reported = |result: Result<()>| {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("unplugged"), "{error}");
+        };
+
+        // While `finish()` or `drain()` waits for the rest
+        for drain in [false, true] {
+            let (mut sink, ..) = fake_speaker_sink(fmt);
+            sink.write(two_seconds()).await.unwrap();
+            let state = Arc::clone(&sink.state);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                state.fail("unplugged".into());
+            });
+            is_reported(if drain {
+                sink.drain().await
+            } else {
+                sink.finish().await
+            });
+        }
+
+        // Before more audio comes
+        let (mut sink, ..) = fake_speaker_sink(fmt);
+        sink.state.fail("unplugged".into());
+        is_reported(sink.write(two_seconds()).await);
+    }
+
+    #[test]
+    fn a_device_that_takes_nothing_counts_as_failed() {
+        let state = SpeakerState::default();
+        state.queue().extend([0.0; 10]);
+        let (short, long) = (Duration::from_millis(50), Duration::from_mins(5));
+        state.wait(10, short, long).unwrap();
+        let error = state.wait(0, short, long).unwrap_err().to_string();
+        assert!(error.contains("stopped playing"), "{error}");
+
+        // Sooner after an error, which is then the reason
+        let state = Arc::new(SpeakerState::default());
+        state.queue().extend([0.0; 10]);
+        let callback = Arc::clone(&state);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            *callback.last_error() = Some("bad state".into());
+        });
+        let error = state.wait(0, long, short).unwrap_err().to_string();
+        assert!(error.contains("bad state"), "{error}");
     }
 
     struct CountingToneProvider {
