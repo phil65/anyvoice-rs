@@ -59,7 +59,7 @@ enum Command {
         #[arg(long)]
         speed: Option<f32>,
         /// Pitch adjustment in percent/Hz (Edge TTS).
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         pitch: Option<f32>,
         /// Delivery style instructions (e.g. OpenAI gpt-4o-mini-tts).
         #[arg(long)]
@@ -472,6 +472,23 @@ async fn run() -> anyvoice::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pitch_can_be_negative() {
+        let args = [
+            "anyvoice",
+            "synthesize",
+            "hi",
+            "-o",
+            "x",
+            "--pitch",
+            "-10.5",
+        ];
+        match Cli::try_parse_from(args).unwrap().command {
+            Command::Synthesize { pitch, .. } => assert_eq!(pitch, Some(-10.5)),
+            other => panic!("expected Synthesize, got {other:?}"),
+        }
+    }
 
     #[test]
     fn parses_openrouter_cli_commands() {
