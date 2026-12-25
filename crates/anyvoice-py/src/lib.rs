@@ -89,7 +89,7 @@ impl SinkSpec {
     }
 }
 
-fn parse_sink(sink: &Bound<'_, PyAny>, wav_path: Option<String>) -> PyResult<SinkSpec> {
+fn parse_sink(sink: &Bound<'_, PyAny>, wav_path: Option<PathBuf>) -> PyResult<SinkSpec> {
     if sink.is_callable() {
         return Ok(SinkSpec::Callback {
             callback: Arc::new(sink.clone().unbind()),
@@ -104,7 +104,7 @@ fn parse_sink(sink: &Bound<'_, PyAny>, wav_path: Option<String>) -> PyResult<Sin
         "wav" => {
             let p = wav_path
                 .ok_or_else(|| PyValueError::new_err("wav_path is required when sink='wav'"))?;
-            Ok(SinkSpec::Wav(PathBuf::from(p)))
+            Ok(SinkSpec::Wav(p))
         }
         "memory" => Ok(SinkSpec::Memory),
         other => Err(PyValueError::new_err(format!(
@@ -273,7 +273,7 @@ impl PyAudio {
     }
 
     /// Writes a `.wav` file to `path`.
-    fn write_wav(&self, path: String) -> PyResult<()> {
+    fn write_wav(&self, path: PathBuf) -> PyResult<()> {
         self.inner.write_wav(&path).map_err(to_py_err)
     }
 }
@@ -743,11 +743,8 @@ impl PyVoiceClient {
     }
 
     /// Wraps this client with a content-addressed SHA-256 disk cache.
-    fn with_cache(&self, cache_dir: String) -> Self {
-        let cached = CachedProvider::new(
-            DynProvider(Arc::clone(&self.provider)),
-            PathBuf::from(cache_dir),
-        );
+    fn with_cache(&self, cache_dir: PathBuf) -> Self {
+        let cached = CachedProvider::new(DynProvider(Arc::clone(&self.provider)), cache_dir);
         Self {
             provider: Arc::new(cached),
         }
@@ -778,7 +775,7 @@ impl PyVoiceClient {
     fn stream(
         &self,
         sink: Option<&Bound<'_, PyAny>>,
-        wav_path: Option<String>,
+        wav_path: Option<PathBuf>,
         mode: &str,
         min_sentence_chars: usize,
         prefetch: usize,

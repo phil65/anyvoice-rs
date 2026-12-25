@@ -1,5 +1,6 @@
 from asyncio import Future
 from collections.abc import Awaitable, Callable
+from os import PathLike
 from types import TracebackType
 from typing import Literal, Self
 
@@ -29,7 +30,7 @@ class Audio:
     def pcm_bytes(self) -> bytes: ...
     def wav_bytes(self) -> bytes: ...
     def to_vtt(self, words_per_cue: int = 6) -> str: ...
-    def write_wav(self, path: str) -> None: ...
+    def write_wav(self, path: str | PathLike[str]) -> None: ...
 
 class SpeechStream:
     mode: StreamMode
@@ -100,12 +101,12 @@ class VoiceClient:
         base_url: str | None = None,
         voice: str | None = None,
     ) -> VoiceClient: ...
-    def with_cache(self, cache_dir: str) -> VoiceClient: ...
+    def with_cache(self, cache_dir: str | PathLike[str]) -> VoiceClient: ...
     def stream(
         self,
         *,
         sink: SinkKind | ChunkCallback = "speaker",
-        wav_path: str | None = None,
+        wav_path: str | PathLike[str] | None = None,
         mode: StreamMode = "sync_run",
         min_sentence_chars: int = 20,
         prefetch: int = 2,

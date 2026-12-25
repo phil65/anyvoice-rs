@@ -277,6 +277,17 @@ async def test_callback_exception_stays_the_same_when_raised_again(pcm_server: s
                 await stream.feed(TWO_SENTENCES[0])
 
 
+async def test_paths_can_be_path_objects(pcm_server: str, tmp_path: Path) -> None:
+    tts = VoiceClient.openai(base_url=pcm_server, api_key="test")
+    audio = await tts.with_cache(tmp_path / "cache").synthesize("hello")
+    assert len(list((tmp_path / "cache").glob("*.wav"))) == 1
+    audio.write_wav(tmp_path / "audio.wav")
+    async with tts.stream(sink="wav", wav_path=tmp_path / "stream.wav") as stream:
+        await stream.feed("hello")
+    assert (tmp_path / "audio.wav").read_bytes() == audio.wav_bytes()
+    assert (tmp_path / "stream.wav").read_bytes() == audio.wav_bytes()
+
+
 @pytest.mark.parametrize("mode", ["sync_run", "async_queue"])
 async def test_text_can_be_fed_while_something_waits_for_the_end(
     pcm_server: str, mode: str
