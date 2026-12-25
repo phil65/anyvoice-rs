@@ -1,9 +1,10 @@
-//! Google Gemini Text-to-Speech provider (`gemini-2.5-flash-preview-tts`, `gemini-2.5-pro-preview-tts`).
+//! Google Gemini Text-to-Speech provider (`gemini-3.8-flash-tts`, `gemini-3.8-flash-lite-tts`).
 //!
 //! Uses the standard Gemini REST `generateContent` endpoint with `responseModalities: ["AUDIO"]`,
 //! supports natural-language style directions via `SynthesisRequest::instructions`, and decodes
-//! the returned 24 kHz 16-bit mono PCM directly with zero transcoding overhead.
+//! the returned 24 kHz 16-bit mono audio (WAV, or raw PCM from the models before 3.8).
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -21,7 +22,7 @@ const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta
 
 /// `generateContent` answers only when the whole clip is ready, which takes minutes for long texts.
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_mins(10);
-const DEFAULT_MODEL: &str = "gemini-2.5-flash-preview-tts";
+const DEFAULT_MODEL: &str = "gemini-3.8-flash-tts";
 const DEFAULT_VOICE: &str = "Kore";
 
 /// Prebuilt Gemini TTS voices (`(name, gender)`).
@@ -57,6 +58,14 @@ const GEMINI_VOICES: &[(&str, Gender)] = &[
     ("Sadaltager", Gender::Male),
     ("Sulafat", Gender::Female),
 ];
+
+/// Whether the model is older than 3.8. Those take the style of the speech as a part of the text; the
+/// newer ones read all of the text aloud and have a field for the style.
+fn takes_style_in_text(model: &str) -> bool {
+    ["gemini-2.5-", "gemini-3.1-"]
+        .iter()
+        .any(|series| model.starts_with(series))
+}
 
 /// Google Gemini Text-to-Speech provider (`GEMINI_API_KEY` or `GOOGLE_API_KEY`).
 #[derive(Debug, Clone)]
@@ -123,7 +132,7 @@ impl GeminiProvider {
         })
     }
 
-    /// Sets the Gemini TTS model (`gemini-2.5-flash-preview-tts`, `gemini-2.5-pro-preview-tts`, ...).
+    /// Sets the Gemini TTS model (`gemini-3.8-flash-tts`, `gemini-3.8-flash-lite-tts`, ...).
     #[must_use]
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
         self.model = model.into();
@@ -159,13 +168,18 @@ impl TtsProvider for GeminiProvider {
     }
 
     fn cache_discriminator(&self) -> String {
-        format!(
+        let mut key = format!(
             "gemini:{}:{}:{}:{}",
             self.base_url,
             self.model,
             self.default_voice,
             self.language_code.as_deref().unwrap_or("")
-        )
+        );
+        // Clips that 0.5.2 and older cached for these models start with a click and speak the style
+        if !takes_style_in_text(&self.model) {
+            key.push_str(":speech-metadata");
+        }
+        key
     }
 
     async fn synthesize(&self, req: &SynthesisRequest) -> Result<Audio> {
@@ -173,9 +187,20 @@ impl TtsProvider for GeminiProvider {
             return Err(Error::InvalidInput("text must not be empty".into()));
         }
 
-        let prompt = match req.instructions.as_deref() {
-            Some(inst) if !inst.trim().is_empty() => format!("{}:\n{}", inst.trim(), req.text),
-            _ => req.text.clone(),
+        let style = req
+            .instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|style| !style.is_empty());
+        let part = match style {
+            Some(style) if takes_style_in_text(&self.model) => Part {
+                text: format!("{style}:\n{}", req.text).into(),
+                speech_metadata: None,
+            },
+            _ => Part {
+                text: req.text.as_str().into(),
+                speech_metadata: style.map(|style| SpeechMetadata { style }),
+            },
         };
         let voice_name = req.voice.as_deref().unwrap_or(&self.default_voice);
         let url = format!("{}/models/{}:generateContent", self.base_url, self.model);
@@ -192,7 +217,13 @@ impl TtsProvider for GeminiProvider {
         }
         #[derive(Serialize)]
         struct Part<'a> {
-            text: &'a str,
+            text: Cow<'a, str>,
+            #[serde(rename = "speechMetadata", skip_serializing_if = "Option::is_none")]
+            speech_metadata: Option<SpeechMetadata<'a>>,
+        }
+        #[derive(Serialize)]
+        struct SpeechMetadata<'a> {
+            style: &'a str,
         }
         #[derive(Serialize)]
         struct GenerationConfig<'a> {
@@ -210,8 +241,13 @@ impl TtsProvider for GeminiProvider {
         }
         #[derive(Serialize)]
         struct VoiceConfig<'a> {
-            #[serde(rename = "prebuiltVoiceConfig")]
-            prebuilt_voice_config: PrebuiltVoiceConfig<'a>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            voice: Option<&'a str>,
+            #[serde(
+                rename = "prebuiltVoiceConfig",
+                skip_serializing_if = "Option::is_none"
+            )]
+            prebuilt_voice_config: Option<PrebuiltVoiceConfig<'a>>,
         }
         #[derive(Serialize)]
         struct PrebuiltVoiceConfig<'a> {
@@ -219,17 +255,24 @@ impl TtsProvider for GeminiProvider {
             voice_name: &'a str,
         }
 
+        let voice_config = if takes_style_in_text(&self.model) {
+            VoiceConfig {
+                voice: None,
+                prebuilt_voice_config: Some(PrebuiltVoiceConfig { voice_name }),
+            }
+        } else {
+            VoiceConfig {
+                voice: Some(voice_name),
+                prebuilt_voice_config: None,
+            }
+        };
         let body = Body {
-            contents: [Content {
-                parts: [Part { text: &prompt }],
-            }],
+            contents: [Content { parts: [part] }],
             generation_config: GenerationConfig {
                 response_modalities: ["AUDIO"],
                 speech_config: SpeechConfig {
                     language_code: self.language_code.as_deref(),
-                    voice_config: VoiceConfig {
-                        prebuilt_voice_config: PrebuiltVoiceConfig { voice_name },
-                    },
+                    voice_config,
                 },
             },
         };
@@ -292,14 +335,13 @@ impl TtsProvider for GeminiProvider {
         let raw = BASE64
             .decode(inline.data.trim())
             .map_err(|e| Error::Codec(format!("invalid Gemini base64 audio: {e}")))?;
-        let format = parse_pcm_mime_format(&inline.mime_type);
-        let mut audio = Audio::from_pcm_le(&raw, format);
-        if audio.is_empty() {
-            return Err(Error::Provider {
-                provider: "gemini",
-                message: "empty audio response".into(),
-            });
-        }
+        let media_type = inline.mime_type.split(';').next().unwrap_or_default();
+        let mut audio = super::decode_pcm_or_container(
+            "gemini",
+            Some(&media_type.trim().to_ascii_lowercase()),
+            &raw,
+            parse_pcm_mime_format(&inline.mime_type),
+        )?;
         audio.timings = estimate_word_timings(&req.text, audio.duration_ms());
         if let Some(target) = req.format {
             audio = audio.convert_format(target);
@@ -358,6 +400,80 @@ mod tests {
             AudioFormat::new(16_000, 2)
         );
         assert_eq!(parse_pcm_mime_format(""), AudioFormat::PCM_24KHZ_MONO);
+    }
+
+    /// Answers one request with `response` and returns the URL and the body of the request.
+    fn answer_once(response: serde_json::Value) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap() > 0 {
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+            let length = head.split("content-length: ").nth(1).unwrap();
+            let length = length.lines().next().unwrap().trim().parse().unwrap();
+            let mut request = vec![0; length];
+            stream.read_exact(&mut request).unwrap();
+            let body = response.to_string();
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(answer.as_bytes()).unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        (url, server)
+    }
+
+    fn audio_response(media_type: &str, bytes: &[u8]) -> serde_json::Value {
+        let data = BASE64.encode(bytes);
+        serde_json::json!({"candidates": [{
+            "content": {"parts": [{"inlineData": {"mimeType": media_type, "data": data}}]},
+            "finishReason": "STOP",
+        }]})
+    }
+
+    #[tokio::test]
+    async fn style_and_audio_format_depend_on_the_model() {
+        let samples = vec![1000_i16; 240];
+        let wav = Audio::new(samples.clone(), AudioFormat::PCM_24KHZ_MONO).to_wav_bytes();
+        let pcm = &wav[44..];
+        let request = SynthesisRequest::new("Hello.").instructions("Calm");
+        for (model, media_type, bytes, part, voice) in [
+            (
+                None,
+                "audio/wav",
+                wav.as_slice(),
+                serde_json::json!({"text": "Hello.", "speechMetadata": {"style": "Calm"}}),
+                serde_json::json!({"voice": "Kore"}),
+            ),
+            (
+                Some("gemini-2.5-pro-preview-tts"),
+                "audio/L16;codec=pcm;rate=24000",
+                pcm,
+                serde_json::json!({"text": "Calm:\nHello."}),
+                serde_json::json!({"prebuiltVoiceConfig": {"voiceName": "Kore"}}),
+            ),
+        ] {
+            let (url, server) = answer_once(audio_response(media_type, bytes));
+            let mut provider = GeminiProvider::new("key").with_base_url(url);
+            if let Some(model) = model {
+                provider = provider.with_model(model);
+            }
+            let audio = provider.synthesize(&request).await.unwrap();
+            assert_eq!(audio.samples, samples, "{model:?}");
+            assert_eq!(audio.format, AudioFormat::PCM_24KHZ_MONO);
+            let sent: serde_json::Value = serde_json::from_str(&server.join().unwrap()).unwrap();
+            assert_eq!(sent["contents"][0]["parts"][0], part, "{model:?}");
+            let speech = &sent["generationConfig"]["speechConfig"];
+            assert_eq!(speech["voiceConfig"], voice, "{model:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

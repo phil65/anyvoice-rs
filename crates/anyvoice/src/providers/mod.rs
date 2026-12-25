@@ -106,6 +106,7 @@ pub(crate) fn content_type_essence(resp: &reqwest::Response) -> Option<String> {
     feature = "cartesia",
     feature = "deepgram",
     feature = "elevenlabs",
+    feature = "gemini",
     feature = "openai"
 ))]
 pub(crate) fn preview_str(s: &str) -> String {
@@ -120,7 +121,12 @@ pub(crate) fn preview_str(s: &str) -> String {
     }
 }
 
-#[cfg(any(feature = "deepgram", feature = "elevenlabs", feature = "openai"))]
+#[cfg(any(
+    feature = "deepgram",
+    feature = "elevenlabs",
+    feature = "gemini",
+    feature = "openai"
+))]
 fn is_non_audio_content_type(ct: &str) -> bool {
     ct == "application/json"
         || ct.ends_with("+json")
@@ -129,7 +135,12 @@ fn is_non_audio_content_type(ct: &str) -> bool {
         || ct.ends_with("+xml")
 }
 
-#[cfg(any(feature = "deepgram", feature = "elevenlabs", feature = "openai"))]
+#[cfg(any(
+    feature = "deepgram",
+    feature = "elevenlabs",
+    feature = "gemini",
+    feature = "openai"
+))]
 fn audio_container_ext_from_content_type(ct: &str) -> Option<&'static str> {
     match ct {
         "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => Some("wav"),
@@ -138,7 +149,12 @@ fn audio_container_ext_from_content_type(ct: &str) -> Option<&'static str> {
     }
 }
 
-#[cfg(any(feature = "deepgram", feature = "elevenlabs", feature = "openai"))]
+#[cfg(any(
+    feature = "deepgram",
+    feature = "elevenlabs",
+    feature = "gemini",
+    feature = "openai"
+))]
 fn detect_container_magic(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
         Some("wav")
@@ -151,7 +167,12 @@ fn detect_container_magic(bytes: &[u8]) -> Option<&'static str> {
 
 /// Validates and decodes an HTTP 200 audio payload that is expected to be raw PCM, while handling
 /// non-audio error payloads (`application/json`, `text/*`), WAV/MP3 containers, and empty bodies.
-#[cfg(any(feature = "deepgram", feature = "elevenlabs", feature = "openai"))]
+#[cfg(any(
+    feature = "deepgram",
+    feature = "elevenlabs",
+    feature = "gemini",
+    feature = "openai"
+))]
 pub(crate) fn decode_pcm_or_container(
     provider: &'static str,
     ct: Option<&str>,
