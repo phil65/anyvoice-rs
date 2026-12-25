@@ -143,15 +143,19 @@ fn has_speakable_text(s: &str) -> bool {
     s.chars().any(char::is_alphanumeric)
 }
 
+/// True if the dot at `dot_idx` follows a single letter (`J.`), whatever punctuation is before it
+/// (`„J.`, `**J.`, `—J.`). An apostrophe or accent inside a word (`don't.`) is part of the word.
 fn is_initial_before(s: &str, dot_idx: usize) -> bool {
-    let prefix = &s[..dot_idx];
-    let token = prefix
-        .rsplit(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | '"' | '.' | '-'))
-        .next()
-        .unwrap_or("")
-        .trim_start_matches(['\'', '‘', '“']);
-    let mut chars = token.chars();
-    chars.next().is_some_and(char::is_alphabetic) && chars.next().is_none()
+    let mut before = s[..dot_idx].chars().rev();
+    if !before.next().is_some_and(char::is_alphabetic) {
+        return false;
+    }
+    match before.next() {
+        None => true,
+        Some('\'' | '’') => before.next().is_none_or(|c| !c.is_alphanumeric()),
+        // Combining accents: `schön` may come as `scho` + U+0308 + `n`.
+        Some(c) => !c.is_alphanumeric() && !matches!(c, '\u{300}'..='\u{36f}'),
+    }
 }
 
 fn is_abbreviation_before(s: &str, dot_idx: usize) -> bool {
@@ -261,6 +265,27 @@ mod tests {
         assert_eq!(
             split_sentences("We read J.-P. Sartre yesterday. It was great.", 10),
             vec!["We read J.-P. Sartre yesterday.", "It was great."]
+        );
+    }
+
+    #[test]
+    fn keeps_initials_after_quotes_markup_and_dashes() {
+        for first in [
+            "Das Buch ist von „J. R. R. Tolkien“ geschrieben.",
+            "This book is by **J. K. Rowling** and it is good.",
+            "The author of this book—J. K. Rowling—wrote more.",
+            "See the books of Tolkien/J. K. Rowling here now.",
+            "They all like to read ‘J. K. Rowling’ in bed.",
+        ] {
+            assert_eq!(
+                split_sentences(&format!("{first} Then we left."), 20),
+                vec![first, "Then we left."]
+            );
+        }
+        // A decomposed umlaut is not a word boundary.
+        assert_eq!(
+            split_sentences("Das ist wirklich sehr scho\u{308}n. Danach gehen wir.", 20).len(),
+            2
         );
     }
 
