@@ -312,8 +312,8 @@ impl Audio {
     #[must_use]
     pub fn to_vtt(&self, words_per_cue: usize) -> String {
         let mut out = String::from("WEBVTT\n\n");
-        let chunk_size = words_per_cue.max(1);
-        for group in self.timings.chunks(chunk_size) {
+        let mut cues = self.timings.chunks(words_per_cue.max(1)).peekable();
+        while let Some(group) = cues.next() {
             let Some(first) = group.first() else {
                 continue;
             };
@@ -321,12 +321,25 @@ impl Audio {
                 continue;
             };
             let start = format_vtt_ts(first.offset_ms);
-            let end = format_vtt_ts(last.offset_ms.saturating_add(last.duration_ms.max(100)));
+            let mut end_ms = last.offset_ms.saturating_add(last.duration_ms.max(100));
+            if let Some(next) = cues.peek().and_then(|next| next.first()) {
+                // A cue has to end after its start, or players drop it
+                end_ms = end_ms.min(next.offset_ms.max(first.offset_ms.saturating_add(1)));
+            }
+            let end = format_vtt_ts(end_ms);
             let text: Vec<&str> = group.iter().map(|w| w.text.as_str()).collect();
-            out.push_str(&format!("{start} --> {end}\n{}\n\n", text.join(" ")));
+            let text = escape_vtt(&text.join(" "));
+            out.push_str(&format!("{start} --> {end}\n{text}\n\n"));
         }
         out
     }
+}
+
+/// Escapes what would start a tag, an entity or (`-->`) another cue.
+fn escape_vtt(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 fn format_vtt_ts(ms: u64) -> String {
@@ -775,6 +788,31 @@ mod tests {
         );
         let vtt = audio.to_vtt(4);
         assert!(vtt.starts_with("WEBVTT\n\n00:00:00.000 --> 00:00:00.760\nHello world\n"));
+    }
+
+    #[test]
+    fn vtt_escapes_the_text_and_cues_do_not_overlap() {
+        let timings = [
+            ("AT&T", 0),
+            ("<b>", 20),
+            ("-->", 100),
+            ("&lt;", 120),
+            ("end", 120),
+        ]
+        .map(|(text, offset_ms)| WordTiming {
+            text: text.into(),
+            offset_ms,
+            duration_ms: 20,
+            estimated: false,
+        });
+        let audio = Audio::with_timings(Vec::new(), AudioFormat::PCM_24KHZ_MONO, timings.to_vec());
+        assert_eq!(
+            audio.to_vtt(2),
+            "WEBVTT\n\n\
+             00:00:00.000 --> 00:00:00.100\nAT&amp;T &lt;b&gt;\n\n\
+             00:00:00.100 --> 00:00:00.120\n--&gt; &amp;lt;\n\n\
+             00:00:00.120 --> 00:00:00.220\nend\n\n"
+        );
     }
 
     #[test]
