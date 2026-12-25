@@ -75,6 +75,26 @@ pub(crate) fn build_http_client(
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
+/// The URL of `segments` below `base_url`. They may come from users of the app, so none of them can
+/// lead to another path.
+#[cfg(any(feature = "elevenlabs", feature = "gemini"))]
+pub(crate) fn endpoint(base_url: &str, segments: &[&str]) -> crate::Result<reqwest::Url> {
+    for segment in segments {
+        if matches!(*segment, "" | "." | "..") || segment.contains(['/', '\\']) {
+            return Err(crate::Error::InvalidInput(format!(
+                "{segment:?} is not a valid name in a URL"
+            )));
+        }
+    }
+    let invalid = || crate::Error::InvalidInput(format!("invalid base URL: {base_url}"));
+    let mut url = reqwest::Url::parse(base_url).map_err(|_| invalid())?;
+    url.path_segments_mut()
+        .map_err(|()| invalid())?
+        .pop_if_empty()
+        .extend(segments);
+    Ok(url)
+}
+
 /// Creates a `reqwest::Client` with the library's default connect (10 s) and read (60 s) timeouts.
 #[cfg(any(
     feature = "cartesia",
@@ -472,6 +492,88 @@ mod tests {
             "",
         ] {
             assert!(!own(other), "{other}");
+        }
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "cartesia",
+    feature = "elevenlabs",
+    feature = "gemini",
+    feature = "openai"
+))]
+mod request_tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc::{Receiver, channel};
+
+    use super::*;
+    use crate::{SynthesisRequest, TtsProvider};
+
+    /// Answers every request with what `answer` returns for its path. Gives the URL and the heads of
+    /// the requests.
+    fn serve(answer: impl Fn(&str) -> String + Send + 'static) -> (String, Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut head = Vec::new();
+                let mut byte = [0];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) > 0 {
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8(head).unwrap();
+                let Some(path) = head.split(' ').nth(1) else {
+                    continue;
+                };
+                let answer = answer(path);
+                let _ = tx.send(head);
+                let _ = stream.write_all(
+                    format!("HTTP/1.1 {answer}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                );
+            }
+        });
+        (url, rx)
+    }
+
+    #[tokio::test]
+    async fn a_name_stays_in_its_place_in_the_url() {
+        let (url, requests) = serve(|_| "400 Bad Request".into());
+        let base_url = format!("{url}/v1");
+        for name in ["../other", "..", ".", "", "a/b", "a\\b", "../../v2/x?y="] {
+            let request = SynthesisRequest::new("text").voice(name);
+            let elevenlabs = ElevenLabsProvider::new("my-key").with_base_url(&base_url);
+            let error = elevenlabs.synthesize(&request).await.unwrap_err();
+            assert!(matches!(error, crate::Error::InvalidInput(_)), "{error}");
+            assert!(elevenlabs.synthesize_stream(&request).await.is_err());
+        }
+        let gemini = GeminiProvider::new("my-key").with_base_url(&base_url);
+        let request = SynthesisRequest::new("text");
+        let error = gemini.clone().with_model("../x").synthesize(&request).await;
+        assert!(matches!(error, Err(crate::Error::InvalidInput(_))));
+        assert!(requests.try_recv().is_err());
+
+        for (name, path) in [
+            ("JBFqnCBsd6RMkjVDRZzb", "JBFqnCBsd6RMkjVDRZzb"),
+            ("a?b#c %2F", "a%3Fb%23c%20%252F"),
+        ] {
+            let request = SynthesisRequest::new("text").voice(name);
+            let elevenlabs = ElevenLabsProvider::new("my-key").with_base_url(&base_url);
+            let _ = elevenlabs.synthesize(&request).await;
+            let _ = elevenlabs.synthesize_stream(&request).await;
+            let _ = gemini.clone().with_model(name).synthesize(&request).await;
+            for expected in [
+                format!("POST /v1/text-to-speech/{path}/with-timestamps?output_format=pcm_24000 "),
+                format!("POST /v1/text-to-speech/{path}/stream?output_format=pcm_24000 "),
+                format!("POST /v1/models/{path}:generateContent "),
+            ] {
+                let head = requests.try_recv().unwrap();
+                assert!(head.starts_with(&expected), "{head}");
+            }
         }
     }
 }

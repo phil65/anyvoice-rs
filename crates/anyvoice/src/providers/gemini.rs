@@ -175,7 +175,8 @@ impl TtsProvider for GeminiProvider {
             _ => req.text.clone(),
         };
         let voice_name = req.voice.as_deref().unwrap_or(&self.default_voice);
-        let url = format!("{}/models/{}:generateContent", self.base_url, self.model);
+        let operation = format!("{}:generateContent", self.model);
+        let url = super::endpoint(&self.base_url, &["models", &operation])?;
 
         #[derive(Serialize)]
         struct Body<'a> {
@@ -233,7 +234,7 @@ impl TtsProvider for GeminiProvider {
 
         let resp = self
             .client
-            .post(&url)
+            .post(url)
             .header("x-goog-api-key", self.api_key.expose_secret())
             .json(&body)
             .send()
