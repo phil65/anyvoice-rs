@@ -4,6 +4,8 @@
 //! supports natural-language style directions via `SynthesisRequest::instructions`, and decodes
 //! the returned 24 kHz 16-bit mono PCM directly with zero transcoding overhead.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -69,13 +71,20 @@ impl GeminiProvider {
     #[must_use]
     pub fn new(api_key: impl Into<String>) -> Self {
         Self {
-            client: Client::new(),
+            client: super::default_http_client(),
             api_key: SecretString::from(api_key.into()),
             base_url: DEFAULT_BASE_URL.to_string(),
             model: DEFAULT_MODEL.to_string(),
             default_voice: DEFAULT_VOICE.to_string(),
             language_code: None,
         }
+    }
+
+    /// Sets custom connect and per-read timeouts for HTTP requests.
+    #[must_use]
+    pub fn with_timeouts(mut self, connect_timeout: Duration, read_timeout: Duration) -> Self {
+        self.client = super::build_http_client(connect_timeout, read_timeout);
+        self
     }
 
     /// Creates a provider reading `GEMINI_API_KEY` (or fallback `GOOGLE_API_KEY`) from the environment.
@@ -282,6 +291,12 @@ impl TtsProvider for GeminiProvider {
             .map_err(|e| Error::Codec(format!("invalid Gemini base64 audio: {e}")))?;
         let format = parse_pcm_mime_format(&inline.mime_type);
         let mut audio = Audio::from_pcm_le(&raw, format);
+        if audio.is_empty() {
+            return Err(Error::Provider {
+                provider: "gemini",
+                message: "empty audio response".into(),
+            });
+        }
         audio.timings = estimate_word_timings(&req.text, audio.duration_ms());
         if let Some(target) = req.format {
             audio = audio.convert_format(target);

@@ -4,6 +4,8 @@
 //! streaming and native word timestamps enabled (automatically falling back to raw PCM when a
 //! model does not support SSE) plus speech model / voice discovery via `/models?output_modalities=speech`.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -93,6 +95,13 @@ impl OpenRouterProvider {
     #[must_use]
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.inner = self.inner.with_base_url(base_url);
+        self
+    }
+
+    /// Sets custom connect and per-read timeouts for HTTP requests.
+    #[must_use]
+    pub fn with_timeouts(mut self, connect_timeout: Duration, read_timeout: Duration) -> Self {
+        self.inner = self.inner.with_timeouts(connect_timeout, read_timeout);
         self
     }
 
