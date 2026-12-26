@@ -13,7 +13,7 @@ Documentation: <https://phil65.github.io/anyvoice-rs/> · Rust API: <https://doc
     - **OpenAI & OpenAI-compatible** (`openai`) — `gpt-4o-mini-tts` (with delivery `instructions`), `tts-1`, `tts-1-hd`, streaming raw PCM, and custom `base_url` for local servers (Kokoro-FastAPI, Speaches, OpenedAI Speech; keep using `-p openai --base-url`).
     - **OpenRouter** (`openrouter`) — 40+ speech models behind one API key, native word timings via SSE where the model supports it (with automatic raw-PCM fallback), and per-model voices/models from the models API.
     - **ElevenLabs** (`elevenlabs`) — streaming 24 kHz PCM, native word timings (`/with-timestamps`), and live voice listing.
-    - **Google Gemini TTS** (`gemini`) — `gemini-2.5-flash-preview-tts` / `pro-tts`, natural-language delivery `instructions`, raw 24 kHz PCM, and 30 prebuilt voices (`Kore`, `Puck`, `Fenrir`, ...).
+    - **Google Gemini TTS** (`gemini`) — `gemini-3.8-flash-tts` / `flash-lite-tts`, natural-language delivery `instructions`, 24 kHz PCM, and 30 prebuilt voices (`Kore`, `Puck`, `Fenrir`, ...).
     - **Cartesia Sonic** (`cartesia`) — `sonic-3` / `sonic-2` ultra-low-latency SSE PCM streaming + native word timestamps + live voice listing.
     - **Deepgram Aura-2** (`deepgram`) — low-latency `linear16` 24 kHz HTTP PCM streaming.
 - **Explicit audio formats & timings:** every `Audio` / `AudioChunk` carries `{ sample_rate, channels }`, `.duration()`, `.to_wav_bytes()`, `.convert_format()`, and `WordTiming` + WebVTT (`.to_vtt()`) export.

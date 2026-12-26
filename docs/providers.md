@@ -8,11 +8,15 @@
 | `openai` | `OPENAI_API_KEY` | `gpt-4o-mini-tts` | `coral` |
 | `openrouter` | `OPENROUTER_API_KEY` | `hexgrad/kokoro-82m` | `af_heart` |
 | `elevenlabs` | `ELEVENLABS_API_KEY` | `eleven_multilingual_v2` | `JBFqnCBsd6RMkjVDRZzb` (George) |
-| `gemini` | `GEMINI_API_KEY` or `GOOGLE_API_KEY` | `gemini-2.5-flash-preview-tts` | `Kore` |
+| `gemini` | `GEMINI_API_KEY` or `GOOGLE_API_KEY` | `gemini-3.8-flash-tts` | `Kore` |
 | `cartesia` | `CARTESIA_API_KEY` | `sonic-3` | `a0e99841-438c-4a64-b679-ae501e7d6091` |
 | `deepgram` | `DEEPGRAM_API_KEY` | | `aura-2-thalia-en` |
 
 OpenAI, Gemini and Deepgram have a fixed list of voices in anyvoice; the others are asked for theirs.
+
+Gemini: Google switches the older models (`gemini-2.5-flash-preview-tts`, `gemini-2.5-pro-preview-tts` and
+`gemini-3.1-flash-tts-preview`) off on 30 January 2027. `gemini-3.8-flash-lite-tts` is cheaper and faster than the
+default.
 
 For a local server with the API of OpenAI, such as Kokoro-FastAPI or Speaches, use `openai` with a base URL. In
 Python, Node.js and on the command line it then needs no API key (Rust: `OpenAiProvider::configure`):

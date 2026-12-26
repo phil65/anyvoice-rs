@@ -312,8 +312,8 @@ impl Audio {
     #[must_use]
     pub fn to_vtt(&self, words_per_cue: usize) -> String {
         let mut out = String::from("WEBVTT\n\n");
-        let chunk_size = words_per_cue.max(1);
-        for group in self.timings.chunks(chunk_size) {
+        let mut cues = self.timings.chunks(words_per_cue.max(1)).peekable();
+        while let Some(group) = cues.next() {
             let Some(first) = group.first() else {
                 continue;
             };
@@ -321,12 +321,25 @@ impl Audio {
                 continue;
             };
             let start = format_vtt_ts(first.offset_ms);
-            let end = format_vtt_ts(last.offset_ms.saturating_add(last.duration_ms.max(100)));
+            let mut end_ms = last.offset_ms.saturating_add(last.duration_ms.max(100));
+            if let Some(next) = cues.peek().and_then(|next| next.first()) {
+                // A cue has to end after its start, or players drop it
+                end_ms = end_ms.min(next.offset_ms.max(first.offset_ms.saturating_add(1)));
+            }
+            let end = format_vtt_ts(end_ms);
             let text: Vec<&str> = group.iter().map(|w| w.text.as_str()).collect();
-            out.push_str(&format!("{start} --> {end}\n{}\n\n", text.join(" ")));
+            let text = escape_vtt(&text.join(" "));
+            out.push_str(&format!("{start} --> {end}\n{text}\n\n"));
         }
         out
     }
+}
+
+/// Escapes what would start a tag, an entity or (`-->`) another cue.
+fn escape_vtt(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 fn format_vtt_ts(ms: u64) -> String {
@@ -666,15 +679,24 @@ pub fn resample_stream(
                         chunk.format = st.target;
                         return Some((Ok(chunk), st));
                     }
+                    // Another format from here on: first the rest of the audio so far.
+                    let mut samples = match &mut st.resampler {
+                        Some(r) if r.source() != chunk.format => r.finish(),
+                        _ => Vec::new(),
+                    };
                     if chunk.format == st.target {
                         st.resampler = None;
+                        if !samples.is_empty() {
+                            samples.append(&mut chunk.samples);
+                            chunk.samples = samples;
+                        }
                         return Some((Ok(chunk), st));
                     }
                     let resampler = match &mut st.resampler {
                         Some(r) if r.source() == chunk.format => r,
                         slot => slot.insert(StreamResampler::new(chunk.format, st.target)),
                     };
-                    let samples = resampler.process(&chunk.samples);
+                    samples.append(&mut resampler.process(&chunk.samples));
                     if samples.is_empty() && chunk.timings.is_empty() {
                         continue;
                     }
@@ -769,6 +791,31 @@ mod tests {
     }
 
     #[test]
+    fn vtt_escapes_the_text_and_cues_do_not_overlap() {
+        let timings = [
+            ("AT&T", 0),
+            ("<b>", 20),
+            ("-->", 100),
+            ("&lt;", 120),
+            ("end", 120),
+        ]
+        .map(|(text, offset_ms)| WordTiming {
+            text: text.into(),
+            offset_ms,
+            duration_ms: 20,
+            estimated: false,
+        });
+        let audio = Audio::with_timings(Vec::new(), AudioFormat::PCM_24KHZ_MONO, timings.to_vec());
+        assert_eq!(
+            audio.to_vtt(2),
+            "WEBVTT\n\n\
+             00:00:00.000 --> 00:00:00.100\nAT&amp;T &lt;b&gt;\n\n\
+             00:00:00.100 --> 00:00:00.120\n--&gt; &amp;lt;\n\n\
+             00:00:00.120 --> 00:00:00.220\nend\n\n"
+        );
+    }
+
+    #[test]
     fn estimated_timings_cover_full_duration() {
         let timings = estimate_word_timings("Hello, world! Ready now.", 2000);
         assert_eq!(timings.len(), 4);
@@ -824,6 +871,23 @@ mod tests {
                 actual, expected.samples,
                 "sample mismatch for target {target:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn resample_stream_keeps_the_tail_when_the_format_changes() {
+        let target = AudioFormat::new(48_000, 1);
+        for (rate, expected) in [(48_000, 600 + 100), (24_000, 600 + 200)] {
+            let chunks = [
+                AudioChunk::new(vec![5; 100], AudioFormat::new(8_000, 1)),
+                AudioChunk::new(vec![5; 100], AudioFormat::new(rate, 1)),
+            ];
+            let stream: crate::types::AudioStream = Box::pin(futures::stream::iter(chunks.map(Ok)));
+            let samples: usize = resample_stream(stream, target)
+                .map(|c| c.unwrap().samples.len())
+                .fold(0, |sum, n| async move { sum + n })
+                .await;
+            assert_eq!(samples, expected, "8 kHz, then {rate} Hz");
         }
     }
 }

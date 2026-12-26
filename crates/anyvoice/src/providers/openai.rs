@@ -3,7 +3,7 @@
 //! Works with OpenAI (`gpt-4o-mini-tts`, `tts-1`, `tts-1-hd`) as well as OpenAI-compatible
 //! servers such as OpenRouter, Kokoro-FastAPI, Speaches, and OpenedAI Speech via `with_base_url`.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -40,6 +40,38 @@ const OPENAI_VOICES: &[(&str, Gender)] = &[
     ("verse", Gender::Male),
 ];
 
+/// How the audio is asked for, the simplest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Framing {
+    Raw,
+    Sse,
+    SseWithWordTimes,
+}
+
+impl Framing {
+    /// What to try next after an error that says that the model doesn't support this.
+    ///
+    /// OpenRouter's docs give the text for `stream_format`, but not for `timestamp_granularities`,
+    /// so any text of that kind leads to the next simpler request.
+    fn fallback(self, status: StatusCode, body: &str) -> Option<Self> {
+        let body = body.to_ascii_lowercase();
+        if status != StatusCode::NOT_FOUND || self == Self::Raw {
+            None
+        } else if body.contains("stream_format") {
+            Some(Self::Raw)
+        } else if body.contains("timestamp_granularities")
+            || body.contains("no endpoints found that support")
+        {
+            Some(match self {
+                Self::SseWithWordTimes => Self::Sse,
+                _ => Self::Raw,
+            })
+        } else {
+            None
+        }
+    }
+}
+
 /// OpenAI / OpenAI-compatible Text-to-Speech provider.
 #[derive(Debug, Clone)]
 pub struct OpenAiProvider {
@@ -52,7 +84,8 @@ pub struct OpenAiProvider {
     sse: bool,
     word_timestamps: bool,
     extra_body: Map<String, Value>,
-    no_sse_models: Arc<Mutex<HashSet<String>>>,
+    /// The models that turned out to support less than what is asked for
+    known_limits: Arc<Mutex<HashMap<String, Framing>>>,
 }
 
 impl OpenAiProvider {
@@ -69,7 +102,7 @@ impl OpenAiProvider {
             sse: false,
             word_timestamps: false,
             extra_body: Map::new(),
-            no_sse_models: Arc::new(Mutex::new(HashSet::new())),
+            known_limits: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -177,21 +210,28 @@ impl OpenAiProvider {
         &self.model
     }
 
-    fn is_sse_disabled_for_model(&self) -> bool {
-        self.no_sse_models
+    /// What to ask the model for: what is configured, or less if it is known not to support that.
+    fn framing(&self) -> Framing {
+        let configured = match (self.sse, self.word_timestamps) {
+            (false, _) => Framing::Raw,
+            (true, false) => Framing::Sse,
+            (true, true) => Framing::SseWithWordTimes,
+        };
+        self.known_limits
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(&self.model)
+            .get(&self.model)
+            .map_or(configured, |&limit| configured.min(limit))
     }
 
-    fn mark_model_no_sse(&self) {
-        self.no_sse_models
+    fn remember_limit(&self, limit: Framing) {
+        self.known_limits
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(self.model.clone());
+            .insert(self.model.clone(), limit);
     }
 
-    fn build_request_body(&self, req: &SynthesisRequest, use_sse: bool) -> Value {
+    fn build_request_body(&self, req: &SynthesisRequest, framing: Framing) -> Value {
         let voice = req.voice.as_deref().unwrap_or(&self.default_voice);
         let speed = req.speed.map(|s| s.clamp(0.25, 4.0));
 
@@ -206,14 +246,14 @@ impl OpenAiProvider {
         if let Some(instr) = req.instructions.as_deref() {
             body.insert("instructions".into(), Value::String(instr.to_string()));
         }
-        if use_sse {
+        if framing != Framing::Raw {
             body.insert("stream_format".into(), Value::String("sse".into()));
-            if self.word_timestamps {
-                body.insert(
-                    "timestamp_granularities".into(),
-                    serde_json::json!(["word"]),
-                );
-            }
+        }
+        if framing == Framing::SseWithWordTimes {
+            body.insert(
+                "timestamp_granularities".into(),
+                serde_json::json!(["word"]),
+            );
         }
         for (k, v) in &self.extra_body {
             body.insert(k.clone(), v.clone());
@@ -240,35 +280,27 @@ impl OpenAiProvider {
             return Err(Error::InvalidInput("text must not be empty".into()));
         }
 
-        let use_sse = self.sse && !self.is_sse_disabled_for_model();
-        let body = self.build_request_body(req, use_sse);
-        let resp = self.post_speech(&body).await?;
-
-        if !resp.status().is_success() {
+        let mut framing = self.framing();
+        let resp = loop {
+            let body = self.build_request_body(req, framing);
+            let resp = self.post_speech(&body).await?;
+            if resp.status().is_success() {
+                break resp;
+            }
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            if use_sse && is_sse_unsupported_error(status, &text) {
-                self.mark_model_no_sse();
-                let fallback_body = self.build_request_body(req, false);
-                let retry = self.post_speech(&fallback_body).await?;
-                if !retry.status().is_success() {
-                    let retry_status = retry.status();
-                    let retry_text = retry.text().await.unwrap_or_default();
-                    return Err(Error::Provider {
-                        provider: self.provider_id,
-                        message: format!("HTTP {retry_status}: {retry_text}"),
-                    });
-                }
-                return Ok((retry, false));
-            }
-            return Err(Error::Provider {
-                provider: self.provider_id,
-                message: format!("HTTP {status}: {text}"),
-            });
-        }
+            let Some(simpler) = framing.fallback(status, &text) else {
+                return Err(Error::Provider {
+                    provider: self.provider_id,
+                    message: format!("HTTP {status}: {text}"),
+                });
+            };
+            self.remember_limit(simpler);
+            framing = simpler;
+        };
 
         // A server that ignores `stream_format` sends raw audio (any content type).
-        let resp_is_sse = use_sse
+        let resp_is_sse = framing != Framing::Raw
             && resp
                 .headers()
                 .get(reqwest::header::CONTENT_TYPE)
@@ -330,10 +362,6 @@ fn header_pcm_format(resp: &reqwest::Response, header_name: &str) -> Option<Audi
         .get(header_name)
         .and_then(|v| v.to_str().ok())
         .and_then(parse_pcm_media_type)
-}
-
-fn is_sse_unsupported_error(status: StatusCode, body: &str) -> bool {
-    status == StatusCode::NOT_FOUND && body.to_ascii_lowercase().contains("stream_format")
 }
 
 fn canonical_json(value: &Value) -> String {
@@ -412,8 +440,12 @@ fn extract_sse_error_message(error: Option<Value>) -> String {
 
 fn parse_sse_data_line(json_str: &str, provider: &'static str) -> Result<ParsedSse> {
     let trimmed = json_str.trim();
-    if trimmed.is_empty() || trimmed == "[DONE]" {
+    if trimmed.is_empty() {
         return Ok(ParsedSse::Ignore);
+    }
+    // How some compatible servers mark the end
+    if trimmed == "[DONE]" {
+        return Ok(ParsedSse::Done { media_type: None });
     }
     let invalid = |e: serde_json::Error| Error::Provider {
         provider,
@@ -526,6 +558,7 @@ impl TtsProvider for OpenAiProvider {
             let mut pcm_bytes = Vec::new();
             let mut timings = Vec::new();
             let mut done_format = None;
+            let mut done = false;
 
             for line in text.lines() {
                 if let Some(payload) = line.strip_prefix("data:") {
@@ -534,6 +567,7 @@ impl TtsProvider for OpenAiProvider {
                         ParsedSse::Timings(t) => timings.extend(t),
                         ParsedSse::Done { media_type } => {
                             done_format = media_type.as_deref().and_then(parse_pcm_media_type);
+                            done = true;
                             break;
                         }
                         ParsedSse::Ignore => {}
@@ -541,6 +575,9 @@ impl TtsProvider for OpenAiProvider {
                 }
             }
 
+            if !done {
+                return Err(super::incomplete_stream(self.provider_id));
+            }
             let format = done_format
                 .or(header_format)
                 .unwrap_or(AudioFormat::PCM_24KHZ_MONO);
@@ -674,53 +711,11 @@ impl TtsProvider for OpenAiProvider {
                         st.done = true;
                         return Some((Err(Error::Http(e)), st));
                     }
+                    // The last line may come without a line break
+                    None if !st.line_buf.is_empty() => st.line_buf.push(b'\n'),
                     None => {
-                        if !st.line_buf.is_empty() {
-                            let raw_line = std::mem::take(&mut st.line_buf);
-                            let line_str = String::from_utf8_lossy(&raw_line);
-                            let line = line_str.trim_end_matches(['\r', '\n']);
-                            if let Some(payload) = line.strip_prefix("data:") {
-                                match parse_sse_data_line(payload, st.provider_id) {
-                                    Ok(ParsedSse::Audio(bytes)) => {
-                                        let samples = pcm_delta_to_samples(
-                                            &bytes,
-                                            &mut st.pcm_carry,
-                                            st.source_format,
-                                        );
-                                        if !samples.is_empty() {
-                                            st.done = true;
-                                            st.emitted_audio = true;
-                                            let timings = std::mem::take(&mut st.pending_timings);
-                                            let chunk =
-                                                make_chunk(samples, st.source_format, timings);
-                                            return Some((Ok(chunk), st));
-                                        }
-                                    }
-                                    Err(e) => {
-                                        st.done = true;
-                                        return Some((Err(e), st));
-                                    }
-                                    Ok(ParsedSse::Timings(t)) => st.pending_timings.extend(t),
-                                    _ => {}
-                                }
-                            }
-                        }
                         st.done = true;
-                        if !st.emitted_audio {
-                            return Some((
-                                Err(Error::Provider {
-                                    provider: st.provider_id,
-                                    message: "empty audio response".into(),
-                                }),
-                                st,
-                            ));
-                        }
-                        if let Some(chunk) =
-                            trailing_timings_chunk(&mut st.pending_timings, st.source_format)
-                        {
-                            return Some((Ok(chunk), st));
-                        }
-                        return None;
+                        return Some((Err(super::incomplete_stream(st.provider_id)), st));
                     }
                 }
             }
@@ -855,7 +850,7 @@ mod tests {
         );
         assert_eq!(
             parse_sse_data_line("[DONE]", "openrouter").unwrap(),
-            ParsedSse::Ignore
+            ParsedSse::Done { media_type: None }
         );
         assert_eq!(
             parse_sse_data_line("   ", "openrouter").unwrap(),
@@ -899,25 +894,98 @@ mod tests {
     }
 
     #[test]
-    fn detects_404_sse_fallback_and_remembers_model() {
-        let body = r#"{"error":{"message":"No endpoints found that support stream_format sse.","code":404}}"#;
-        assert!(is_sse_unsupported_error(StatusCode::NOT_FOUND, body));
-        assert!(!is_sse_unsupported_error(StatusCode::BAD_REQUEST, body));
-        assert!(!is_sse_unsupported_error(
-            StatusCode::NOT_FOUND,
-            r#"{"error":{"message":"Model not found"}}"#
-        ));
+    fn falls_back_to_what_the_model_supports_and_remembers_it() {
+        use Framing::{Raw, Sse, SseWithWordTimes};
+
+        // The text for `sse` is from OpenRouter's docs; those for word times are assumptions
+        let sse = "No endpoints found that support stream_format sse.";
+        let words = "No endpoints found that support timestamp_granularities word.";
+        let other = "No endpoints found that support the requested parameters.";
+        for (framing, message, expected) in [
+            (SseWithWordTimes, sse, Some(Raw)),
+            (Sse, sse, Some(Raw)),
+            (SseWithWordTimes, words, Some(Sse)),
+            (SseWithWordTimes, other, Some(Sse)),
+            (Sse, other, Some(Raw)),
+            (Raw, other, None),
+            (SseWithWordTimes, "Model not found", None),
+            (SseWithWordTimes, "No endpoints found for some/model.", None),
+        ] {
+            let body = format!(r#"{{"error":{{"message":"{message}","code":404}}}}"#);
+            let fallback = framing.fallback(StatusCode::NOT_FOUND, &body);
+            assert_eq!(fallback, expected, "{framing:?}: {message}");
+            assert_eq!(framing.fallback(StatusCode::BAD_REQUEST, &body), None);
+        }
 
         let p = OpenAiProvider::new("key")
             .with_model("model-a")
-            .with_sse(true);
-        assert!(!p.is_sse_disabled_for_model());
-        p.mark_model_no_sse();
-        assert!(p.is_sse_disabled_for_model());
+            .with_sse(true)
+            .with_word_timestamps(true);
+        assert_eq!(p.framing(), SseWithWordTimes);
+        p.remember_limit(Sse);
+        assert_eq!(p.framing(), Sse);
+        assert_eq!(p.clone().with_sse(false).framing(), Raw);
 
-        // Clone shares learned fallback state for the same model, but a different model still tries SSE.
+        // Clone shares learned fallback state for the same model, but a different model still tries all.
         let p_other = p.clone().with_model("model-b");
-        assert!(!p_other.is_sse_disabled_for_model());
+        assert_eq!(p_other.framing(), SseWithWordTimes);
+    }
+
+    #[tokio::test]
+    async fn models_without_word_times_still_work() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut with_words = Vec::new();
+            for stream in listener.incoming().take(3) {
+                let mut s = stream.unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0u8; 2048];
+                while !request.ends_with(b"}") {
+                    let n = s.read(&mut buf).unwrap();
+                    request.extend_from_slice(&buf[..n]);
+                }
+                let has_words =
+                    String::from_utf8_lossy(&request).contains("timestamp_granularities");
+                with_words.push(has_words);
+                let (head, body) = if has_words {
+                    (
+                        "404 Not Found\r\nContent-Type: application/json",
+                        r#"{"error":{"message":"No endpoints found that support timestamp_granularities word."}}"#.to_string(),
+                    )
+                } else {
+                    let b64 = BASE64.encode([1u8, 0, 2, 0]);
+                    (
+                        "200 OK\r\nContent-Type: text/event-stream",
+                        format!(
+                            "data: {{\"type\":\"speech.audio.delta\",\"audio\":\"{b64}\"}}\n\ndata: {{\"type\":\"speech.audio.done\"}}\n\n"
+                        ),
+                    )
+                };
+                let answer = format!(
+                    "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(answer.as_bytes()).unwrap();
+            }
+            with_words
+        });
+
+        let provider = OpenAiProvider::new("key")
+            .with_base_url(format!("http://{addr}"))
+            .with_sse(true)
+            .with_word_timestamps(true);
+        for _ in 0..2 {
+            let audio = provider
+                .synthesize(&SynthesisRequest::new("hello"))
+                .await
+                .unwrap();
+            assert_eq!(audio.samples, [1, 2]);
+        }
+        assert_eq!(server.join().unwrap(), [true, false, false]);
     }
 
     #[test]
@@ -926,7 +994,7 @@ mod tests {
 
         // Default OpenAI sends no SSE or extra fields.
         let default_p = OpenAiProvider::new("key");
-        let default_body = default_p.build_request_body(&req, false);
+        let default_body = default_p.build_request_body(&req, default_p.framing());
         assert!(default_body.get("stream_format").is_none());
         assert!(default_body.get("timestamp_granularities").is_none());
         assert_eq!(
@@ -936,7 +1004,7 @@ mod tests {
 
         // Word timestamps without SSE must NOT send timestamp_granularities.
         let ts_only = OpenAiProvider::new("key").with_word_timestamps(true);
-        let ts_only_body = ts_only.build_request_body(&req, false);
+        let ts_only_body = ts_only.build_request_body(&req, ts_only.framing());
         assert!(ts_only_body.get("stream_format").is_none());
         assert!(ts_only_body.get("timestamp_granularities").is_none());
 
@@ -944,7 +1012,7 @@ mod tests {
         let sse_p = OpenAiProvider::new("key")
             .with_sse(true)
             .with_word_timestamps(true);
-        let sse_body = sse_p.build_request_body(&req, true);
+        let sse_body = sse_p.build_request_body(&req, sse_p.framing());
         assert_eq!(sse_body["stream_format"], "sse");
         assert_eq!(
             sse_body["timestamp_granularities"],
@@ -974,7 +1042,7 @@ mod tests {
             .with_extra_body(extra_b);
         assert_eq!(pa.cache_discriminator(), pb.cache_discriminator());
         assert!(pa.cache_discriminator().starts_with("openrouter:"));
-        let body_a = pa.build_request_body(&req, false);
+        let body_a = pa.build_request_body(&req, pa.framing());
         assert_eq!(body_a["b"], 2);
         assert_eq!(body_a["provider"]["zdr"], true);
     }
@@ -1116,5 +1184,52 @@ mod tests {
             matches!(err2, Error::Http(ref e) if e.is_timeout()),
             "got {err2:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_stream_without_its_last_event_is_an_error() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for (idx, stream) in listener.incoming().take(4).enumerate() {
+                let mut s = stream.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let b64 = BASE64.encode([1u8, 0, 2, 0]);
+                let audio =
+                    format!("data: {{\"type\":\"speech.audio.delta\",\"audio\":\"{b64}\"}}\n\n");
+                // The last line has no line break
+                let done = if idx < 2 {
+                    ""
+                } else {
+                    "data: {\"type\":\"speech.audio.done\"}"
+                };
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                let _ = s.write_all(format!("{head}{audio}{done}").as_bytes());
+            }
+        });
+
+        let provider = OpenAiProvider::new("key")
+            .with_sse(true)
+            .with_base_url(format!("http://{addr}"));
+        let request = SynthesisRequest::new("hello");
+        for complete in [false, true] {
+            let whole = provider.synthesize(&request).await;
+            assert_eq!(whole.is_ok(), complete, "{whole:?}");
+
+            let mut stream = provider.synthesize_stream(&request).await.unwrap();
+            assert_eq!(stream.next().await.unwrap().unwrap().samples, [1, 2]);
+            match stream.next().await {
+                None => assert!(complete),
+                Some(end) => {
+                    let error = end.unwrap_err().to_string();
+                    assert!(!complete && error.contains("before the end"), "{error}");
+                    assert!(stream.next().await.is_none());
+                }
+            }
+        }
     }
 }

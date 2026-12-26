@@ -8,6 +8,10 @@ CPython 3.14 or newer. The module is `anyvoice_rs`.
 
 --8<-- "README.md:python"
 
+Everything with `await` below starts at once and returns an `asyncio.Future`. For several at once, use
+`asyncio.gather(tts.synthesize("a"), tts.synthesize("b"))`; `asyncio.create_task()` and `TaskGroup.create_task()`
+take only coroutines, so they need an `async def` around the call.
+
 ## Client
 
 `VoiceClient.edge(voice=None)`, or `openai()`, `openrouter()`, `elevenlabs()`, `gemini()`, `cartesia()`,
@@ -62,6 +66,12 @@ async with VoiceClient.edge().stream(sink=send) as speech:
     async for token in tokens:
         await speech.feed(token)
 ```
+
+`feed` waits while enough sentences are on their way. If a timeout ends it, the stream goes on: the next `feed`
+or the end of the block starts with the sentences that were still waiting, so don't feed the same text again.
+
+On Linux, `"speaker"` plays through the ALSA library of the system. If a desktop has no sound that way, the ALSA
+plugin of its sound server is missing (Debian and Ubuntu: `pipewire-alsa`, or `libasound2-plugins` for PulseAudio).
 
 The [options](providers.md#options) of `synthesize` work here, too. `await speech.cancel()` stops at once, and so
 does an exception in the block.

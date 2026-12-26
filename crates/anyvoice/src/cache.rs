@@ -84,13 +84,20 @@ impl<P: TtsProvider> CachedProvider<P> {
         )
     }
 
+    /// The entry for `key`. None if there is none or if its file is damaged: it is then fetched again.
     fn read_cached(&self, key: &str) -> Result<Option<Audio>> {
         let (wav_path, timings_path) = self.entry_paths(key);
         if !wav_path.exists() {
             return Ok(None);
         }
         let wav_bytes = std::fs::read(&wav_path)?;
-        let mut audio = Audio::from_wav_bytes(&wav_bytes)?;
+        if !is_whole_wav(&wav_bytes) {
+            return Ok(None);
+        }
+        let mut audio = match Audio::from_wav_bytes(&wav_bytes) {
+            Ok(audio) if !audio.is_empty() => audio,
+            _ => return Ok(None),
+        };
         if timings_path.exists()
             && let Ok(raw) = std::fs::read_to_string(&timings_path)
             && let Ok(timings) = serde_json::from_str::<Vec<WordTiming>>(&raw)
@@ -119,6 +126,12 @@ impl<P: TtsProvider> CachedProvider<P> {
         }
         Ok(())
     }
+}
+
+/// Whether the file is as long as its RIFF header says (a file can be cut off by a crash).
+fn is_whole_wav(bytes: &[u8]) -> bool {
+    let size = bytes.get(4..8).and_then(|size| size.try_into().ok());
+    size.is_some_and(|size| u32::from_le_bytes(size) as usize == bytes.len() - 8)
 }
 
 #[async_trait]
@@ -219,6 +232,36 @@ mod tests {
 
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(a1, a2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fetches_damaged_entries_again() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let dir =
+            std::env::temp_dir().join(format!("anyvoice-cache-damaged-{}", uuid::Uuid::new_v4()));
+        let cached = CachedProvider::new(CountingProvider(Arc::clone(&calls)), &dir);
+        let req = SynthesisRequest::new("hello");
+        let expected = cached.synthesize(&req).await.unwrap();
+
+        let (path, _) = cached.entry_paths(&cached.cache_key(&req));
+        let whole = std::fs::read(&path).unwrap();
+        let silent = Audio::new(Vec::new(), AudioFormat::PCM_24KHZ_MONO).to_wav_bytes();
+        let zeros = vec![0; whole.len()];
+        for damaged in [
+            &[][..],
+            b"garbage",
+            &whole[..20],
+            &whole[..200],
+            &silent,
+            &zeros,
+        ] {
+            std::fs::write(&path, damaged).unwrap();
+            calls.store(0, Ordering::SeqCst);
+            assert_eq!(cached.synthesize(&req).await.unwrap(), expected);
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{} bytes", damaged.len());
+            assert_eq!(std::fs::read(&path).unwrap(), whole);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

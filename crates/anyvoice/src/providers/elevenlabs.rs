@@ -236,6 +236,14 @@ impl TtsProvider for ElevenLabsProvider {
             name: String,
             #[serde(default)]
             labels: std::collections::HashMap<String, String>,
+            #[serde(default)]
+            verified_languages: Option<Vec<VerifiedLanguage>>,
+        }
+        #[derive(Deserialize)]
+        struct VerifiedLanguage {
+            language: String,
+            #[serde(default)]
+            locale: Option<String>,
         }
 
         let parsed: VoicesResp = resp.json().await?;
@@ -248,10 +256,18 @@ impl TtsProvider for ElevenLabsProvider {
                     Some("male") => Gender::Male,
                     _ => Gender::Unknown,
                 };
+                // The voice's own language; the others that it speaks don't count
+                let language = v.labels.get("language").cloned();
+                let locale = v
+                    .verified_languages
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|verified| language.as_ref().is_none_or(|l| *l == verified.language))
+                    .find_map(|verified| verified.locale);
                 VoiceInfo {
                     id: v.voice_id,
                     name: v.name,
-                    locale: v.labels.get("accent").cloned(),
+                    locale: locale.or(language),
                     gender,
                     provider: "elevenlabs".to_string(),
                 }
@@ -334,5 +350,45 @@ mod tests {
         assert_eq!(words[1].text, "go!");
         assert_eq!(words[1].offset_ms, 300);
         assert_eq!(words[1].duration_ms, 220);
+    }
+
+    #[tokio::test]
+    async fn locale_of_a_voice_is_its_language_not_the_accent() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 2048]);
+            let body = serde_json::json!({"voices": [
+                {
+                    "voice_id": "verified",
+                    "name": "",
+                    "labels": {"accent": "british", "language": "en"},
+                    "verified_languages": [
+                        {"language": "de", "model_id": "m", "locale": "de-DE"},
+                        {"language": "en", "model_id": "m", "locale": "en-GB"},
+                    ],
+                },
+                {"voice_id": "label", "name": "", "labels": {"accent": "berlin", "language": "de"}},
+                {
+                    "voice_id": "unknown",
+                    "name": "",
+                    "labels": {"accent": "american"},
+                    "verified_languages": null,
+                },
+            ]})
+            .to_string();
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(answer.as_bytes()).unwrap();
+        });
+        let provider = ElevenLabsProvider::new("key").with_base_url(format!("http://{addr}"));
+        let voices = provider.list_voices().await.unwrap();
+        let locales: Vec<_> = voices.iter().map(|v| v.locale.as_deref()).collect();
+        assert_eq!(locales, [Some("en-GB"), Some("de"), None]);
     }
 }

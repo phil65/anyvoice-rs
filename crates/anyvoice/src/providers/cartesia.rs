@@ -399,18 +399,25 @@ impl TtsProvider for CartesiaProvider {
         let text = resp.text().await?;
         let mut pcm_bytes = Vec::new();
         let mut timings = Vec::new();
+        let mut done = false;
 
         for line in text.lines() {
             if let Some(payload) = line.strip_prefix("data:") {
                 match parse_sse_data_line(payload)? {
                     ParsedSse::Audio(b) => pcm_bytes.extend_from_slice(&b),
                     ParsedSse::Timings(t) => timings.extend(t),
-                    ParsedSse::Done => break,
+                    ParsedSse::Done => {
+                        done = true;
+                        break;
+                    }
                     ParsedSse::Ignore => {}
                 }
             }
         }
 
+        if !done {
+            return Err(super::incomplete_stream("cartesia"));
+        }
         let mut audio = Audio::from_pcm_le(&pcm_bytes, AudioFormat::PCM_24KHZ_MONO);
         if audio.is_empty() {
             return Err(Error::Provider {
@@ -518,62 +525,11 @@ impl TtsProvider for CartesiaProvider {
                         st.done = true;
                         return Some((Err(Error::Http(e)), st));
                     }
+                    // The last line may come without a line break
+                    None if !st.line_buf.is_empty() => st.line_buf.push(b'\n'),
                     None => {
-                        if !st.line_buf.is_empty() {
-                            let raw_line = std::mem::take(&mut st.line_buf);
-                            let line_str = String::from_utf8_lossy(&raw_line);
-                            let line = line_str.trim_end_matches(['\r', '\n']);
-                            if let Some(payload) = line.strip_prefix("data:") {
-                                match parse_sse_data_line(payload) {
-                                    Ok(ParsedSse::Audio(bytes)) => {
-                                        let mut combined = if st.pcm_carry.is_empty() {
-                                            bytes
-                                        } else {
-                                            let mut v = std::mem::take(&mut st.pcm_carry);
-                                            v.extend_from_slice(&bytes);
-                                            v
-                                        };
-                                        if combined.len() % 2 == 1 {
-                                            st.pcm_carry.push(combined.pop().unwrap());
-                                        }
-                                        if !combined.is_empty() {
-                                            st.done = true;
-                                            st.emitted_audio = true;
-                                            let samples = le_bytes_to_i16(&combined);
-                                            let mut chunk = AudioChunk::new(
-                                                samples,
-                                                AudioFormat::PCM_24KHZ_MONO,
-                                            );
-                                            if !st.pending_timings.is_empty() {
-                                                chunk.timings =
-                                                    std::mem::take(&mut st.pending_timings);
-                                            }
-                                            return Some((Ok(chunk), st));
-                                        }
-                                    }
-                                    Ok(ParsedSse::Timings(t)) => st.pending_timings.extend(t),
-                                    Err(e) => {
-                                        st.done = true;
-                                        return Some((Err(e), st));
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
                         st.done = true;
-                        if !st.emitted_audio {
-                            return Some((
-                                Err(Error::Provider {
-                                    provider: "cartesia",
-                                    message: "empty audio response".into(),
-                                }),
-                                st,
-                            ));
-                        }
-                        if let Some(chunk) = trailing_timings_chunk(&mut st.pending_timings) {
-                            return Some((Ok(chunk), st));
-                        }
-                        return None;
+                        return Some((Err(super::incomplete_stream("cartesia")), st));
                     }
                 }
             }
@@ -799,5 +755,49 @@ mod tests {
         let legacy_voices = provider.list_voices().await.unwrap();
         assert_eq!(legacy_voices.len(), 1);
         assert_eq!(legacy_voices[0].id, "legacy");
+    }
+
+    #[tokio::test]
+    async fn a_stream_without_its_last_event_is_an_error() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for (idx, stream) in listener.incoming().take(4).enumerate() {
+                let mut s = stream.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let b64 = BASE64.encode([1u8, 0, 2, 0]);
+                let audio = format!("data: {{\"type\":\"chunk\",\"data\":\"{b64}\"}}\n\n");
+                // The last line has no line break
+                let done = if idx < 2 {
+                    ""
+                } else {
+                    "data: {\"type\":\"done\"}"
+                };
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                let _ = s.write_all(format!("{head}{audio}{done}").as_bytes());
+            }
+        });
+
+        let provider = CartesiaProvider::new("key").with_base_url(format!("http://{addr}"));
+        let request = SynthesisRequest::new("hello");
+        for complete in [false, true] {
+            let whole = provider.synthesize(&request).await;
+            assert_eq!(whole.is_ok(), complete, "{whole:?}");
+
+            let mut stream = provider.synthesize_stream(&request).await.unwrap();
+            assert_eq!(stream.next().await.unwrap().unwrap().samples, [1, 2]);
+            match stream.next().await {
+                None => assert!(complete),
+                Some(end) => {
+                    let error = end.unwrap_err().to_string();
+                    assert!(!complete && error.contains("before the end"), "{error}");
+                    assert!(stream.next().await.is_none());
+                }
+            }
+        }
     }
 }

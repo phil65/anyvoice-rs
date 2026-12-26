@@ -37,8 +37,12 @@ jobs:
           working-directory: ${{ env.PACKAGE_DIR }}
           target: ${{ matrix.target }}
           manylinux: "2_28"
-          before-script-linux: yum install -y alsa-lib-devel pkgconfig
-          args: --release --out dist -i python3.14 python3.14t
+          # `warn` doesn't bundle libasound: ours would not find the system's plugins for PulseAudio
+          # and PipeWire. The copy is only for systems without ALSA (anyvoice_rs/_libasound.py).
+          before-script-linux: |
+            yum install -y alsa-lib-devel pkgconfig
+            cp -L /usr/lib64/libasound.so.2 python/anyvoice_rs/
+          args: --release --out dist --auditwheel warn -i python3.14 python3.14t
           sccache: "true"
 
       - name: Upload wheel

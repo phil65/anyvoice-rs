@@ -1,3 +1,4 @@
+import ast
 import asyncio
 import contextvars
 import gc
@@ -12,7 +13,8 @@ from threading import Thread
 
 import pytest
 
-from anyvoice_rs import Audio, SpeechStream, VoiceClient, split_sentences
+import anyvoice_rs
+from anyvoice_rs import Audio, SpeechStream, VoiceClient, _libasound, split_sentences
 
 
 def test_split_sentences() -> None:
@@ -24,6 +26,26 @@ def test_split_sentences() -> None:
         "Dr. Smith shipped v0.5.1 today!",
         "Visit https://example.com for 3.14 mm parts.",
     ]
+
+
+@pytest.mark.parametrize("has_system_alsa", [True, False])
+@pytest.mark.parametrize("has_copy", [True, False])
+def test_own_libasound_is_only_a_fallback(
+    has_system_alsa: bool, has_copy: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def import_module(name: str) -> None:
+        if not has_system_alsa:
+            raise ImportError("libasound.so.2: cannot open shared object file")
+
+    copy = tmp_path / "libasound.so.2"
+    if has_copy:
+        copy.touch()
+    loaded: list[str] = []
+    monkeypatch.setattr(_libasound, "_COPY", copy)
+    monkeypatch.setattr(_libasound, "import_module", import_module)
+    monkeypatch.setattr("ctypes.CDLL", loaded.append)
+    _libasound.ensure_loadable()
+    assert loaded == ([str(copy)] if has_copy and not has_system_alsa else [])
 
 
 def test_client_construction(tmp_path: Path) -> None:
@@ -107,6 +129,31 @@ def pcm_server() -> Iterator[str]:
         Thread(target=httpd.serve_forever, daemon=True).start()
         yield f"http://127.0.0.1:{httpd.server_port}/v1"
         httpd.shutdown()
+
+
+async def test_stubs_declare_the_futures_that_the_methods_return(pcm_server: str) -> None:
+    stub = Path(anyvoice_rs.__file__).with_name("__init__.pyi").read_text(encoding="utf-8")
+    returns = {
+        node.name: ast.unparse(node.returns)
+        for node in ast.walk(ast.parse(stub))
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.returns
+    }
+    tts = VoiceClient.openai(base_url=pcm_server, api_key="test")
+    stream = tts.stream(sink="memory")
+    for method, args in [
+        (tts.synthesize, ("hello",)),
+        (tts.list_voices, ()),
+        (stream.__aenter__, ()),
+        (stream.feed, ("hello",)),
+        (stream.finish, ()),
+        (stream.wait_closed, ()),
+        (stream.__aexit__, ()),
+        (stream.cancel, ()),
+    ]:
+        result = method(*args)
+        assert asyncio.isfuture(result), method.__name__
+        assert returns[method.__name__].startswith("Future["), method.__name__
+        await result
 
 
 TWO_SENTENCES = ("The first sentence of this test. ", "And here comes the second one!")
@@ -228,6 +275,49 @@ async def test_callback_exception_stays_the_same_when_raised_again(pcm_server: s
         async with tts.stream(sink=fail, mode="sync_sentence") as stream:
             with pytest.raises(SinkFailed):
                 await stream.feed(TWO_SENTENCES[0])
+
+
+async def test_paths_can_be_path_objects(pcm_server: str, tmp_path: Path) -> None:
+    tts = VoiceClient.openai(base_url=pcm_server, api_key="test")
+    audio = await tts.with_cache(tmp_path / "cache").synthesize("hello")
+    assert len(list((tmp_path / "cache").glob("*.wav"))) == 1
+    audio.write_wav(tmp_path / "audio.wav")
+    async with tts.stream(sink="wav", wav_path=tmp_path / "stream.wav") as stream:
+        await stream.feed("hello")
+    assert (tmp_path / "audio.wav").read_bytes() == audio.wav_bytes()
+    assert (tmp_path / "stream.wav").read_bytes() == audio.wav_bytes()
+
+
+@pytest.mark.parametrize("mode", ["sync_run", "async_queue"])
+async def test_text_can_be_fed_while_something_waits_for_the_end(
+    pcm_server: str, mode: str
+) -> None:
+    tts = VoiceClient.openai(base_url=pcm_server, api_key="test")
+    chunks: list[Audio] = []
+    async with asyncio.timeout(5):
+        async with tts.stream(sink=chunks.append, mode=mode) as stream:  # type: ignore[arg-type]
+            closed = stream.wait_closed()
+            for text in TWO_SENTENCES:
+                await stream.feed(text)
+            assert not closed.done()
+        await closed
+    assert sum(c.duration_ms for c in chunks) == 200
+
+
+async def test_timeout_in_feed_loses_no_sentence(pcm_server: str) -> None:
+    async def slow_sink(audio: Audio) -> None:
+        chunks.append(audio)
+        await asyncio.wait_for(may_go_on.wait(), 5)
+
+    chunks: list[Audio] = []
+    may_go_on = asyncio.Event()
+    tts = VoiceClient.openai(base_url=pcm_server, api_key="test")
+    async with tts.stream(sink=slow_sink, prefetch=1, min_sentence_chars=3) as stream:
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(stream.feed("One. Two. Three. Four. Five. "), 0.2)
+        may_go_on.set()
+        await stream.feed("Six. ")
+    assert sum(c.duration_ms for c in chunks) == 600
 
 
 def test_stream_validation() -> None:
