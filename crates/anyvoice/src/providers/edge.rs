@@ -156,6 +156,7 @@ impl EdgeProvider {
         let rate = format_rate(req.speed.unwrap_or(1.0));
         let pitch = format_pitch(req.pitch.unwrap_or(0.0));
         let volume = format_volume(req.volume.unwrap_or(1.0));
+        let voice = xml_escape(&strip_control_chars(voice));
         let escaped = xml_escape(&strip_control_chars(&req.text));
         let ssml = format!(
             "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>\
@@ -541,6 +542,26 @@ mod tests {
         assert!(
             matches!(err_before, Error::WebSocket(ref msg) if msg.contains("1011")),
             "expected WebSocket close error before audio, got {err_before:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn voice_is_escaped_in_the_ssml() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tokio_tungstenite::tungstenite::accept(stream).unwrap();
+            let _ = ws.read();
+            ws.read().unwrap().to_string()
+        });
+        let provider = EdgeProvider::new().with_ws_endpoint(format!("ws://{addr}/edge/v1"));
+        let request = SynthesisRequest::new("hello").voice("x'>other text<a b='");
+        provider.synthesize_once(&request).await.unwrap_err();
+        let ssml = server.join().unwrap();
+        assert!(
+            ssml.contains("<voice name='x&apos;&gt;other text&lt;a b=&apos;'>"),
+            "{ssml}"
         );
     }
 

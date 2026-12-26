@@ -67,11 +67,65 @@ pub(crate) fn build_http_client(
     connect_timeout: std::time::Duration,
     read_timeout: std::time::Duration,
 ) -> reqwest::Client {
+    // The key and the text are only meant for the server that was chosen (reqwest would drop no more
+    // than the `Authorization` header). A redirect to another one is an error with its status.
+    let same_server = reqwest::redirect::Policy::custom(|attempt| {
+        let is_same = attempt
+            .previous()
+            .last()
+            .is_some_and(|previous| is_same_server(previous, attempt.url()));
+        if !is_same {
+            attempt.stop()
+        } else if attempt.previous().len() > 10 {
+            attempt.error("too many redirects")
+        } else {
+            attempt.follow()
+        }
+    });
     reqwest::Client::builder()
         .connect_timeout(connect_timeout)
         .read_timeout(read_timeout)
+        .redirect(same_server)
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .expect("the TLS backend can be initialized")
+}
+
+/// Whether `next` is on the server of `previous`, or on the same one with HTTPS instead of HTTP.
+#[cfg(any(
+    feature = "cartesia",
+    feature = "deepgram",
+    feature = "edge",
+    feature = "elevenlabs",
+    feature = "gemini",
+    feature = "openai"
+))]
+fn is_same_server(previous: &reqwest::Url, next: &reqwest::Url) -> bool {
+    let is_upgrade = || {
+        previous.host() == next.host()
+            && (previous.scheme(), next.scheme()) == ("http", "https")
+            && (previous.port(), next.port()) == (None, None)
+    };
+    previous.origin() == next.origin() || is_upgrade()
+}
+
+/// The URL of `segments` below `base_url`. They may come from users of the app, so none of them can
+/// lead to another path.
+#[cfg(any(feature = "elevenlabs", feature = "gemini"))]
+pub(crate) fn endpoint(base_url: &str, segments: &[&str]) -> crate::Result<reqwest::Url> {
+    for segment in segments {
+        if matches!(*segment, "" | "." | "..") || segment.contains(['/', '\\']) {
+            return Err(crate::Error::InvalidInput(format!(
+                "{segment:?} is not a valid name in a URL"
+            )));
+        }
+    }
+    let invalid = || crate::Error::InvalidInput(format!("invalid base URL: {base_url}"));
+    let mut url = reqwest::Url::parse(base_url).map_err(|_| invalid())?;
+    url.path_segments_mut()
+        .map_err(|()| invalid())?
+        .pop_if_empty()
+        .extend(segments);
+    Ok(url)
 }
 
 /// Creates a `reqwest::Client` with the library's default connect (10 s) and read (60 s) timeouts.
@@ -500,6 +554,148 @@ mod tests {
             "",
         ] {
             assert!(!own(other), "{other}");
+        }
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "cartesia",
+    feature = "elevenlabs",
+    feature = "gemini",
+    feature = "openai"
+))]
+mod request_tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc::{Receiver, channel};
+
+    use super::*;
+    use crate::{SynthesisRequest, TtsProvider};
+
+    /// Answers every request with what `answer` returns for its path. Gives the URL and the heads of
+    /// the requests.
+    fn serve(answer: impl Fn(&str) -> String + Send + 'static) -> (String, Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut head = Vec::new();
+                let mut byte = [0];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) > 0 {
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8(head).unwrap();
+                let Some(path) = head.split(' ').nth(1) else {
+                    continue;
+                };
+                let answer = answer(path);
+                let _ = tx.send(head);
+                let _ = stream.write_all(
+                    format!("HTTP/1.1 {answer}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                );
+            }
+        });
+        (url, rx)
+    }
+
+    fn providers(base_url: &str) -> [Box<dyn TtsProvider>; 4] {
+        [
+            Box::new(ElevenLabsProvider::new("my-key").with_base_url(base_url)),
+            Box::new(CartesiaProvider::new("my-key").with_base_url(base_url)),
+            Box::new(GeminiProvider::new("my-key").with_base_url(base_url)),
+            Box::new(OpenAiProvider::new("my-key").with_base_url(base_url)),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_another_server_is_not_followed() {
+        for status in ["302 Found", "307 Temporary Redirect"] {
+            let (other, other_requests) = serve(|_| "400 Bad Request".into());
+            let (url, _requests) = serve(move |_| format!("{status}\r\nLocation: {other}/x"));
+            for provider in providers(&url) {
+                let request = SynthesisRequest::new("private text");
+                let error = provider.synthesize(&request).await.unwrap_err().to_string();
+                assert!(error.contains(status), "{}: {error}", provider.id());
+            }
+            assert!(other_requests.try_recv().is_err(), "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_on_the_same_server_is_followed() {
+        let (url, requests) = serve(|path| match path.strip_prefix("/new") {
+            Some(_) => "400 Bad Request".into(),
+            None => format!("307 Temporary Redirect\r\nLocation: /new{path}"),
+        });
+        for provider in providers(&url) {
+            let request = SynthesisRequest::new("text");
+            let error = provider.synthesize(&request).await.unwrap_err().to_string();
+            assert!(error.contains("400"), "{}: {error}", provider.id());
+            requests.try_recv().unwrap();
+            let second = requests.try_recv().unwrap();
+            assert!(
+                second.contains(" /new/") && second.contains("my-key"),
+                "{second}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_an_upgrade_to_https_counts_as_the_same_server() {
+        let same = |previous: &str, next: &str| {
+            is_same_server(&previous.parse().unwrap(), &next.parse().unwrap())
+        };
+        assert!(same("https://a.example/v1", "https://a.example:443/v2"));
+        assert!(same("http://a.example/v1", "https://a.example/v1"));
+        for next in [
+            "http://a.example/v1",
+            "https://b.example/v1",
+            "https://a.example:8443/v1",
+            "https://a.example.b.example/v1",
+        ] {
+            assert!(!same("https://a.example/v1", next), "{next}");
+        }
+        assert!(!same("http://a.example:8080/", "https://a.example/"));
+    }
+
+    #[tokio::test]
+    async fn a_name_stays_in_its_place_in_the_url() {
+        let (url, requests) = serve(|_| "400 Bad Request".into());
+        let base_url = format!("{url}/v1");
+        for name in ["../other", "..", ".", "", "a/b", "a\\b", "../../v2/x?y="] {
+            let request = SynthesisRequest::new("text").voice(name);
+            let elevenlabs = ElevenLabsProvider::new("my-key").with_base_url(&base_url);
+            let error = elevenlabs.synthesize(&request).await.unwrap_err();
+            assert!(matches!(error, crate::Error::InvalidInput(_)), "{error}");
+            assert!(elevenlabs.synthesize_stream(&request).await.is_err());
+        }
+        let gemini = GeminiProvider::new("my-key").with_base_url(&base_url);
+        let request = SynthesisRequest::new("text");
+        let error = gemini.clone().with_model("../x").synthesize(&request).await;
+        assert!(matches!(error, Err(crate::Error::InvalidInput(_))));
+        assert!(requests.try_recv().is_err());
+
+        for (name, path) in [
+            ("JBFqnCBsd6RMkjVDRZzb", "JBFqnCBsd6RMkjVDRZzb"),
+            ("a?b#c %2F", "a%3Fb%23c%20%252F"),
+        ] {
+            let request = SynthesisRequest::new("text").voice(name);
+            let elevenlabs = ElevenLabsProvider::new("my-key").with_base_url(&base_url);
+            let _ = elevenlabs.synthesize(&request).await;
+            let _ = elevenlabs.synthesize_stream(&request).await;
+            let _ = gemini.clone().with_model(name).synthesize(&request).await;
+            for expected in [
+                format!("POST /v1/text-to-speech/{path}/with-timestamps?output_format=pcm_24000 "),
+                format!("POST /v1/text-to-speech/{path}/stream?output_format=pcm_24000 "),
+                format!("POST /v1/models/{path}:generateContent "),
+            ] {
+                let head = requests.try_recv().unwrap();
+                assert!(head.starts_with(&expected), "{head}");
+            }
         }
     }
 }

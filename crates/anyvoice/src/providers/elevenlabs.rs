@@ -98,16 +98,15 @@ impl ElevenLabsProvider {
     async fn send_request(
         &self,
         req: &SynthesisRequest,
-        path_suffix: &str,
+        operation: &str,
     ) -> Result<reqwest::Response> {
         if req.text.trim().is_empty() {
             return Err(Error::InvalidInput("text must not be empty".into()));
         }
         let voice = req.voice.as_deref().unwrap_or(&self.default_voice);
-        let url = format!(
-            "{}/text-to-speech/{voice}{path_suffix}?output_format=pcm_24000",
-            self.base_url
-        );
+        let mut url = super::endpoint(&self.base_url, &["text-to-speech", voice, operation])?;
+        url.query_pairs_mut()
+            .append_pair("output_format", "pcm_24000");
 
         #[derive(Serialize)]
         struct VoiceSettings {
@@ -132,7 +131,7 @@ impl ElevenLabsProvider {
 
         let resp = self
             .client
-            .post(&url)
+            .post(url)
             .header("xi-api-key", self.api_key.expose_secret())
             .json(&body)
             .send()
@@ -173,7 +172,7 @@ impl TtsProvider for ElevenLabsProvider {
             normalized_alignment: Option<CharAlignment>,
         }
 
-        let resp = self.send_request(req, "/with-timestamps").await?;
+        let resp = self.send_request(req, "with-timestamps").await?;
         let parsed: WithTimestampsResp = resp.json().await?;
         let bytes = BASE64
             .decode(parsed.audio_base64.trim())
@@ -203,7 +202,7 @@ impl TtsProvider for ElevenLabsProvider {
     }
 
     async fn synthesize_stream(&self, req: &SynthesisRequest) -> Result<AudioStream> {
-        let resp = self.send_request(req, "/stream").await?;
+        let resp = self.send_request(req, "stream").await?;
         super::pcm_response_to_stream(resp, "elevenlabs", AudioFormat::PCM_24KHZ_MONO, req.format)
             .await
     }
