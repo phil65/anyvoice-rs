@@ -11,6 +11,9 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use futures::StreamExt;
+use reqwest::header::HeaderMap;
+#[cfg(feature = "openrouter")]
+use reqwest::header::{HeaderName, HeaderValue};
 use reqwest::{Client, StatusCode};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
@@ -84,6 +87,8 @@ pub struct OpenAiProvider {
     sse: bool,
     word_timestamps: bool,
     extra_body: Map<String, Value>,
+    /// Sent with each speech request
+    headers: HeaderMap,
     /// The models that turned out to support less than what is asked for
     known_limits: Arc<Mutex<HashMap<String, Framing>>>,
 }
@@ -102,6 +107,7 @@ impl OpenAiProvider {
             sse: false,
             word_timestamps: false,
             extra_body: Map::new(),
+            headers: HeaderMap::new(),
             known_limits: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -195,6 +201,18 @@ impl OpenAiProvider {
         self
     }
 
+    /// Sends the header with each speech request; a value that can't be one is left out.
+    #[cfg(feature = "openrouter")]
+    #[must_use]
+    pub(crate) fn with_header(mut self, name: &'static str, value: &str) -> Self {
+        let name = HeaderName::from_static(name);
+        match HeaderValue::from_str(value) {
+            Ok(value) => self.headers.insert(name, value),
+            Err(_) => self.headers.remove(name),
+        };
+        self
+    }
+
     #[cfg(feature = "openrouter")]
     pub(crate) fn client(&self) -> &Client {
         &self.client
@@ -266,6 +284,7 @@ impl OpenAiProvider {
         Ok(self
             .client
             .post(&url)
+            .headers(self.headers.clone())
             .bearer_auth(self.api_key.expose_secret())
             .json(body)
             .send()

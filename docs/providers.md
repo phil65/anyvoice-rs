@@ -14,6 +14,9 @@
 
 OpenAI, Gemini and Deepgram have a fixed list of voices in anyvoice; the others are asked for theirs.
 
+OpenRouter's activity page shows the requests as those of `anyvoice`; in Rust, `OpenRouterProvider::with_app` names
+your own app instead.
+
 Gemini: Google switches the older models (`gemini-2.5-flash-preview-tts`, `gemini-2.5-pro-preview-tts` and
 `gemini-3.1-flash-tts-preview`) off on 30 January 2027. `gemini-3.8-flash-lite-tts` is cheaper and faster than the
 default.

@@ -18,6 +18,8 @@ use crate::types::{AudioStream, Gender, SynthesisRequest, TtsProvider, VoiceInfo
 const DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
 const DEFAULT_MODEL: &str = "hexgrad/kokoro-82m";
 const DEFAULT_VOICE: &str = "af_heart";
+const APP_URL: &str = "https://github.com/phil65/anyvoice-rs";
+const APP_TITLE: &str = "anyvoice";
 
 /// Summary of a speech-capable model returned by OpenRouter's `/models` endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,7 +49,20 @@ impl OpenRouterProvider {
             .with_default_voice(DEFAULT_VOICE)
             .with_sse(true)
             .with_word_timestamps(true);
-        Self { inner }
+        Self { inner }.with_app(APP_URL, APP_TITLE)
+    }
+
+    /// Names the app that `OpenRouter`'s activity page shows for the requests (default: anyvoice).
+    ///
+    /// The URL is the app's identity there, the title what is shown. Text that can't be sent as a
+    /// header is left out.
+    #[must_use]
+    pub fn with_app(mut self, url: &str, title: &str) -> Self {
+        self.inner = self
+            .inner
+            .with_header("http-referer", url)
+            .with_header("x-openrouter-title", title);
+        self
     }
 
     /// Creates a provider reading `OPENROUTER_API_KEY` from the environment.
@@ -277,6 +292,43 @@ mod tests {
             }
         );
         assert_eq!(models[2].voice_count, 0);
+    }
+
+    #[tokio::test]
+    async fn requests_name_the_app() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            listener
+                .incoming()
+                .take(2)
+                .map(|stream| {
+                    let mut stream = stream.unwrap();
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        stream.read_exact(&mut byte).unwrap();
+                        head.push(byte[0]);
+                    }
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    String::from_utf8(head).unwrap().to_ascii_lowercase()
+                })
+                .collect::<Vec<_>>()
+        });
+        let ours = OpenRouterProvider::new("key").with_base_url(url);
+        let theirs = ours.clone().with_app("https://app.test", "Theirs");
+        let request = SynthesisRequest::new("hi");
+        assert!(ours.synthesize(&request).await.is_err());
+        assert!(theirs.synthesize(&request).await.is_err());
+        let heads = server.join().unwrap();
+        assert!(heads[0].contains("http-referer: https://github.com/phil65/anyvoice-rs\r\n"));
+        assert!(heads[0].contains("x-openrouter-title: anyvoice\r\n"));
+        assert!(heads[1].contains("http-referer: https://app.test\r\n"));
+        assert!(heads[1].contains("x-openrouter-title: theirs\r\n"));
     }
 
     #[test]
