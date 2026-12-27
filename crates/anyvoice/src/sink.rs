@@ -313,19 +313,34 @@ impl SpeakerState {
 }
 
 #[cfg(feature = "playback")]
+enum SpeakerMessage {
+    Samples(Vec<f32>),
+    /// Barrier sent by [`SpeakerSink::drain`] so it waits until every preceding chunk has been
+    /// appended to [`SpeakerState::queue`] before polling for the queue to empty.
+    Barrier(std::sync::mpsc::SyncSender<()>),
+}
+
+#[cfg(feature = "playback")]
 fn run_speaker_loop(
-    rx: std::sync::mpsc::Receiver<Vec<f32>>,
+    rx: std::sync::mpsc::Receiver<SpeakerMessage>,
     state: &SpeakerState,
     max_queue_samples: usize,
 ) -> Result<()> {
-    while let Ok(buf) = rx.recv() {
+    while let Ok(msg) = rx.recv() {
         if state.is_cancelled() {
             return Ok(());
         }
-        state.queue().extend(buf);
-        // Apply backpressure once ~1 s of audio is buffered so `SpeechStream` prefetch
-        // bounds ahead-of-playback synthesis requests and memory usage.
-        state.wait_until_played(max_queue_samples - 1)?;
+        match msg {
+            SpeakerMessage::Samples(buf) => {
+                state.queue().extend(buf);
+                // Apply backpressure once ~1 s of audio is buffered so `SpeechStream` prefetch
+                // bounds ahead-of-playback synthesis requests and memory usage.
+                state.wait_until_played(max_queue_samples - 1)?;
+            }
+            SpeakerMessage::Barrier(ack) => {
+                let _ = ack.send(());
+            }
+        }
     }
     // Drain remaining audio smoothly before dropping stream.
     state.wait_until_played(0)?;
@@ -338,7 +353,7 @@ fn run_speaker_loop(
 /// Speaker playback sink backed by `cpal` (cross-platform, no PortAudio dependency).
 #[cfg(feature = "playback")]
 pub struct SpeakerSink {
-    tx: Option<std::sync::mpsc::SyncSender<Vec<f32>>>,
+    tx: Option<std::sync::mpsc::SyncSender<SpeakerMessage>>,
     state: Arc<SpeakerState>,
     device_format: AudioFormat,
     resampler: Option<StreamResampler>,
@@ -367,7 +382,7 @@ impl SpeakerSink {
         let device_format = AudioFormat::new(sample_rate, channels);
         let max_queue_samples = (sample_rate as usize * channels as usize).max(1);
 
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(0);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<SpeakerMessage>(0);
         let state = Arc::new(SpeakerState::default());
         let state_bg = Arc::clone(&state);
         let ready = Arc::new((Mutex::new(None::<Result<()>>), std::sync::Condvar::new()));
@@ -505,7 +520,7 @@ impl AudioSink for SpeakerSink {
             .map(|s| f32::from(s) / 32768.0)
             .collect();
         let tx_clone = tx.clone();
-        tokio::task::spawn_blocking(move || tx_clone.send(f32s))
+        tokio::task::spawn_blocking(move || tx_clone.send(SpeakerMessage::Samples(f32s)))
             .await
             .map_err(|e| crate::error::Error::Playback(format!("speaker send join error: {e}")))?
             .or_else(|_| {
@@ -517,10 +532,27 @@ impl AudioSink for SpeakerSink {
     }
 
     async fn drain(&mut self) -> Result<()> {
+        let tx = self.tx.clone();
         let state = Arc::clone(&self.state);
-        tokio::task::spawn_blocking(move || state.wait_until_played(0))
-            .await
-            .map_err(|e| crate::error::Error::Playback(format!("speaker drain join error: {e}")))?
+        tokio::task::spawn_blocking(move || {
+            if let Some(tx) = tx {
+                let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+                let sent = tx.send(SpeakerMessage::Barrier(ack_tx)).is_ok();
+                drop(tx);
+                if !sent || ack_rx.recv().is_err() {
+                    if state.is_cancelled() {
+                        return Ok(());
+                    }
+                    state.check()?;
+                    return Err(crate::error::Error::Playback(
+                        "speaker thread closed".into(),
+                    ));
+                }
+            }
+            state.wait_until_played(0)
+        })
+        .await
+        .map_err(|e| crate::error::Error::Playback(format!("speaker drain join error: {e}")))?
     }
 
     async fn finish(&mut self) -> Result<()> {
@@ -529,7 +561,10 @@ impl AudioSink for SpeakerSink {
             if !tail.is_empty() {
                 let f32s: Vec<f32> = tail.into_iter().map(|s| f32::from(s) / 32768.0).collect();
                 let tx_clone = tx.clone();
-                let _ = tokio::task::spawn_blocking(move || tx_clone.send(f32s)).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    tx_clone.send(SpeakerMessage::Samples(f32s))
+                })
+                .await;
             }
         }
         self.tx.take();
@@ -556,9 +591,17 @@ mod playback_tests {
     fn fake_speaker_sink(
         device_format: AudioFormat,
     ) -> (SpeakerSink, Arc<AtomicUsize>, Arc<AtomicBool>) {
+        fake_speaker_sink_with_delay(device_format, 0, Duration::ZERO)
+    }
+
+    fn fake_speaker_sink_with_delay(
+        device_format: AudioFormat,
+        channel_bound: usize,
+        start_delay: Duration,
+    ) -> (SpeakerSink, Arc<AtomicUsize>, Arc<AtomicBool>) {
         let max_queue_samples =
             (device_format.sample_rate as usize * device_format.channels as usize).max(1);
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(0);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<SpeakerMessage>(channel_bound);
         let state = Arc::new(SpeakerState::default());
         let heard_samples = Arc::new(AtomicUsize::new(0));
         let speaker_done = Arc::new(AtomicBool::new(false));
@@ -597,6 +640,9 @@ mod playback_tests {
                 }
             });
 
+            if !start_delay.is_zero() {
+                std::thread::sleep(start_delay);
+            }
             let result = run_speaker_loop(rx, &state_bg, max_queue_samples);
             stop_cb.store(true, Ordering::Release);
             let _ = cb_thread.join();
@@ -778,6 +824,58 @@ mod playback_tests {
             made < 10,
             "expected backpressure to cap ahead-of-playback requests (< 10), got {made}"
         );
+    }
+
+    #[tokio::test]
+    async fn drain_waits_for_in_flight_chunks_not_yet_queued() {
+        let fmt = AudioFormat::new(24_000, 1);
+        let (mut sink, heard, _) = fake_speaker_sink_with_delay(fmt, 1, Duration::from_millis(60));
+        // `write()` succeeds while the speaker thread has not yet appended samples to `state.queue()`.
+        sink.write(AudioChunk::new(vec![1000; 2400], fmt))
+            .await
+            .unwrap();
+        sink.drain().await.unwrap();
+        assert_eq!(
+            heard.load(Ordering::Relaxed),
+            2400,
+            "drain() returned before queued chunk was appended and played"
+        );
+        sink.finish().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sync_sentence_waits_for_speaker_playback() {
+        use crate::stream::StreamMode;
+
+        let fmt = AudioFormat::new(24_000, 1);
+        let (sink, heard, _) = fake_speaker_sink_with_delay(fmt, 1, Duration::from_millis(60));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let mut stream = SpeechStream::new(
+            Arc::new(CountingToneProvider {
+                requests,
+                samples_per_sentence: 2400, // 100 ms per sentence
+            }),
+            sink,
+            SpeechStreamOptions {
+                min_sentence_chars: 5,
+                mode: StreamMode::SyncSentence,
+                ..Default::default()
+            },
+        );
+
+        stream.feed("First sentence. ").await.unwrap();
+        assert_eq!(
+            heard.load(Ordering::Relaxed),
+            2400,
+            "SyncSentence feed() returned before first sentence finished playing"
+        );
+        stream.feed("Second sentence. ").await.unwrap();
+        assert_eq!(
+            heard.load(Ordering::Relaxed),
+            4800,
+            "SyncSentence feed() returned before second sentence finished playing"
+        );
+        stream.finish().await.unwrap();
     }
 }
 
